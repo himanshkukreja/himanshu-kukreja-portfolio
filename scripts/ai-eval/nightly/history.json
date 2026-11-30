@@ -291,6 +291,22 @@
       "capped": [],
       "failed": [],
       "drops": []
+    },
+    {
+      "at": "2026-11-30T02:55:52.505Z",
+      "sha": "31e6b43308a9adc8ceb10a81e60eacb8bb55c30e",
+      "cap": 1.5,
+      "spend": 0.40609340000000005,
+      "rates": {
+        "citations": 1,
+        "chat": 0.8,
+        "dsa": 0.7272727272727273,
+        "lld-mock": 1,
+        "brief": 0.8695652173913043
+      },
+      "capped": [],
+      "failed": [],
+      "drops": []
     }
   ]
 }
