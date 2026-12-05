@@ -375,6 +375,24 @@
       "drops": [
         "dsa"
       ]
+    },
+    {
+      "at": "2026-12-05T03:02:25.911Z",
+      "sha": "31e6b43308a9adc8ceb10a81e60eacb8bb55c30e",
+      "cap": 1.5,
+      "spend": 0.407827685,
+      "rates": {
+        "citations": 1,
+        "chat": 0.7,
+        "dsa": 0.45454545454545453,
+        "lld-mock": 1,
+        "brief": 0.8695652173913043
+      },
+      "capped": [],
+      "failed": [],
+      "drops": [
+        "chat"
+      ]
     }
   ]
 }
