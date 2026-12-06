@@ -146,7 +146,30 @@ export type PersonRes = {
   truncated: boolean;
 };
 
-export type RecordingsRes = { configured: true; recordings: Recording[]; hasNext: boolean };
+/** Recordings tab order: newest first (default), most active time first, longest total first */
+export type RecordingSort = "newest" | "active" | "longest";
+
+export type RecordingsRes = {
+  configured: true;
+  recordings: Recording[];
+  hasNext: boolean;
+  /** the ?person= filter as a PostHog person id (a learner's Supabase user id is resolved to their person) */
+  person?: string | null;
+};
+
+/** A signed-in person with replays in the window (the Recordings tab's learner picker). */
+export type RecordingLearner = {
+  personId: string;
+  email: string;
+  name: string | null;
+  recordings: number;
+  /** seconds, summed over their recordings */
+  active: number;
+  duration: number;
+  last: string;
+};
+
+export type RecordingLearnersRes = { configured: true; learners: RecordingLearner[]; days: number; truncated: boolean };
 
 export type EmbedRes = { configured: true; id: string; embedUrl: string | null; appUrl: string; shared: boolean };
 

@@ -1,3 +1,5 @@
+import type { RecordingSort } from "./journeys";
+
 /**
  * Which session recordings the admin dashboard shows. PostHog's player skips idle time, so a "5-minute"
  * recording of a visitor who was reading or left a tab open plays for a few seconds. Only recordings with real
@@ -37,3 +39,12 @@ export function activeLabel(active: number, total: number): string {
 }
 
 export const IDLE_NOTE = "The player skips idle time, so it plays for about the active time, not the total.";
+
+/** Recordings tab order (?sort=; newest is the default and stays out of the URL) */
+export const RECORDING_SORTS: { id: RecordingSort; label: string; hint: string }[] = [
+  { id: "newest", label: "Newest", hint: "Most recent first" },
+  { id: "active", label: "Most active", hint: "Most active time first (what the player plays)" },
+  { id: "longest", label: "Longest", hint: "Longest total length first, idle time included" },
+];
+
+export const parseRecordingSort = (v: string | null | undefined): RecordingSort => (v === "active" || v === "longest" ? v : "newest");

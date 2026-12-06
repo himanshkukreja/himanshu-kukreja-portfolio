@@ -3,7 +3,7 @@
  * ../shell/fixtures.ts, which production bundles never load. Deterministic (seeded).
  * Add `&setup=1` to the page URL to preview the "not configured" setup card instead.
  */
-import type { EmbedRes, LiveFeedRes, LiveFilter, LiveHeadRes, LiveReplaysRes, LiveRes, LiveSession, LiveSessionsRes, LiveWindow, NotConfigured, OfflineRes, PageDetailRes, PathsRes, PeopleRes, PersonRes, PersonRow, PhStatus, Recording, RecordingsRes, StreamEvent, TimelineEvent } from "@/lib/analytics/journeys";
+import type { EmbedRes, LiveFeedRes, LiveFilter, LiveHeadRes, LiveReplaysRes, LiveRes, LiveSession, LiveSessionsRes, LiveWindow, NotConfigured, OfflineRes, PageDetailRes, PathsRes, PeopleRes, PersonRes, PersonRow, PhStatus, Recording, RecordingLearnersRes, RecordingsRes, StreamEvent, TimelineEvent } from "@/lib/analytics/journeys";
 import { computePaths, describe, type PathRow, type Props, type TitleOf } from "@/lib/analytics/journeysModel";
 import { replayFixtureChunk, replayFixtureSources } from "./replayFixture";
 import { isCourseVisit, isLessonPath } from "@/lib/learn/paths";
@@ -531,10 +531,23 @@ export function resolveJourneysFixture(u: URL, init?: RequestInit): unknown {
     case "/api/admin/posthog/person":
       return personRes(u.searchParams.get("id") || "", days);
     case "/api/admin/posthog/recordings": {
-      const person = u.searchParams.get("person");
+      const raw = u.searchParams.get("person");
+      // a learner's Supabase id (distinct id) maps to their person, as on the server
+      const person = raw ? (PEOPLE.find((p) => p.id === raw || p.distinctId === raw)?.id ?? raw) : null;
       const path = u.searchParams.get("path");
-      const recordings = ALL_RECORDINGS.filter((r) => (!person || r.personId === person) && (!path || r.pages.includes(path)));
-      return { configured: true, recordings, hasNext: false } satisfies RecordingsRes;
+      const order = u.searchParams.get("order");
+      const value = (r: Recording) => (order === "active" ? r.active : order === "longest" ? r.duration : Date.parse(r.start));
+      const recordings = ALL_RECORDINGS.filter((r) => (!person || r.personId === person) && (!path || r.pages.includes(path))).sort((a, b) => value(b) - value(a));
+      return { configured: true, recordings, hasNext: false, ...(raw ? { person } : {}) } satisfies RecordingsRes;
+    }
+    case "/api/admin/posthog/recordings/learners": {
+      const learners = PEOPLE.filter((p) => p.email)
+        .map((p) => {
+          const recs = ALL_RECORDINGS.filter((r) => r.personId === p.id);
+          return { personId: p.id, email: p.email!, name: p.name, recordings: recs.length, active: recs.reduce((n, r) => n + r.active, 0), duration: recs.reduce((n, r) => n + r.duration, 0), last: recs[0]?.start ?? "" };
+        })
+        .filter((l) => l.recordings > 0);
+      return { configured: true, learners, days, truncated: false } satisfies RecordingLearnersRes;
     }
     case "/api/admin/posthog/recordings/share": {
       const body = JSON.parse(String(init?.body || "{}")) as { id?: string; enabled?: boolean };

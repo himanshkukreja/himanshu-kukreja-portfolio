@@ -1,9 +1,9 @@
 import "server-only";
-import { isExcludedEmail, isLocalHost } from "./exclude";
+import { EXCLUDED_EMAILS, isExcludedEmail, isLocalHost, QA_EMAIL_PREFIX } from "./exclude";
 import { POSTHOG_UI_HOST } from "./config";
 import { DSA_PATH_SQL, STAGING_HOST_SQL, isStagingHost, matchesCourse, type Course, type SessionCourse } from "./courseFilter";
-import { isSubstantialRecording, substantialHavingPredicates } from "./recordingFilter";
-import type { EmbedRes, LiveRes, PageDetailRes, PathsRes, PeopleRes, PersonInfo, PersonRes, PersonRow, Recording, RecordingsRes, StreamEvent, TimelineEvent } from "./journeys";
+import { isSubstantialRecording, MIN_ACTIVE_SECONDS, substantialHavingPredicates } from "./recordingFilter";
+import type { EmbedRes, LiveRes, PageDetailRes, PathsRes, PeopleRes, PersonInfo, PersonRes, PersonRow, Recording, RecordingLearner, RecordingLearnersRes, RecordingSort, RecordingsRes, StreamEvent, TimelineEvent } from "./journeys";
 import { computePaths, describe, eventPropsSelect, parseElements, propsFrom, type PathRow, type TitleOf } from "./journeysModel";
 import { appUrl, cached, uncache, hogql, iso, isUuid, NOISE, INTERNAL, num, phFetch, PhError, softError, str, type Row } from "./posthogServer";
 import { titleResolver } from "./titles";
@@ -251,6 +251,14 @@ async function dsaSessions(days: number): Promise<Map<string, { course: SessionC
   return out;
 }
 
+/** the list API's `order` per sort (it answers highest first for the numeric ones; start_time is its default) */
+const PH_ORDER: Record<RecordingSort, string> = { newest: "start_time", active: "active_seconds", longest: "duration" };
+const sortValue: Record<RecordingSort, (r: ApiRecording) => number> = {
+  newest: (r) => Date.parse(r.start_time || "") || 0,
+  active: (r) => num(r.active_seconds),
+  longest: (r) => num(r.recording_duration),
+};
+
 const hostOf = (r: ApiRecording) => {
   try {
     return r.start_url ? new URL(r.start_url).host : "";
@@ -259,11 +267,13 @@ const hostOf = (r: ApiRecording) => {
   }
 };
 
-async function computeRecordings(opts: { person?: string | null; path?: string | null; days: number; offset: number; limit: number; includeIdle?: boolean; course?: Course; includeStaging?: boolean }): Promise<RecordingsRes> {
+async function computeRecordings(opts: { person?: string | null; path?: string | null; days: number; offset: number; limit: number; includeIdle?: boolean; course?: Course; includeStaging?: boolean; sort?: RecordingSort }): Promise<RecordingsRes> {
   const course = opts.course ?? "all";
   const includeStaging = opts.includeStaging !== false;
+  const sort = opts.sort ?? "newest";
   const base: Record<string, string> = { date_from: `-${opts.days}d` };
-  if (opts.person && isUuid(opts.person)) base.person_uuid = opts.person;
+  // PostHog sorts (so every page is in order across offsets); newest is its default and keeps the old request
+  if (sort !== "newest") base.order = PH_ORDER[sort];
   // only recordings with real activity (server-side, so pages aren't left short or empty); idle ones on request
   if (!opts.includeIdle) base.having_predicates = substantialHavingPredicates();
   // sessions that viewed the page (path filter): asked alongside the replay list, not after it
@@ -274,34 +284,77 @@ async function computeRecordings(opts: { person?: string | null; path?: string |
       ).then((rows) => new Set(rows.map((r) => String(r[0]))))
     : Promise.resolve(null);
   pathSessions.catch(() => null);
+  // one person's replays, from the replay table (the person each recording's distinct id belongs to now): the list API's
+  // person_uuid filter goes by the person id stamped on the session's events, and misses recordings made before a sign-in
+  // merged the visitor into the learner (seen: 18 of a learner's 22). `person` is a PostHog person id or a distinct id (a
+  // learner's Supabase user id): the same query maps it. Asked alongside the class lookup; failing → person_uuid
+  const personSessions =
+    opts.person && isUuid(opts.person)
+      ? hogql(
+          `SELECT session_id, any(person.id)
+            FROM session_replay_events
+            WHERE start_time > now() - INTERVAL ${opts.days + 1} DAY
+              AND (person.id = {p} OR person.id IN (SELECT person_id FROM person_distinct_ids WHERE distinct_id = {p}))
+            GROUP BY session_id
+            ORDER BY min(start_time) DESC
+            LIMIT ${COURSE_IDS_MAX}`,
+          { name: "person_recordings", values: { p: opts.person }, ttlMs: 60_000 }
+        ).then(
+          (rows) => ({ ids: rows.map((r) => String(r[0])), person: str(rows[0]?.[1]) }),
+          () => null
+        )
+      : Promise.resolve(null);
   // class per session (needed for the filter and the row tag); a failed lookup shows everything as SDM rather than failing the list
   const dsa = await dsaSessions(opts.days).catch(() => new Map<string, { course: SessionCourse; staging: boolean }>());
   const courseOf = (id: string): SessionCourse => dsa.get(id)?.course ?? "sdm";
+  const mine = await personSessions;
+  // the person the filter means (shown on the tab); without the lookup, a distinct id is mapped the slow way
+  const person = mine?.person ?? (opts.person && !mine ? await resolvePersonId(opts.person).catch(() => opts.person) : opts.person) ?? null;
+  if (person && isUuid(person) && !mine) base.person_uuid = person;
+  const filtered = opts.person ? { person } : {};
   // internal traffic: the owner's test accounts and localhost sessions aren't shown; staging unless asked for
   const keep = (r: ApiRecording) => {
     const email = typeof r.person?.properties?.email === "string" ? (r.person.properties.email as string) : null;
     const host = hostOf(r);
     if (isExcludedEmail(email) || isLocalHost(host)) return false;
     if (!includeStaging && (isStagingHost(host) || dsa.get(r.id)?.staging)) return false;
-    if (opts.person && r.person?.uuid && r.person.uuid !== opts.person) return false;
+    if (person && !mine && r.person?.uuid && r.person.uuid !== person) return false;
     if (!opts.includeIdle && !isSubstantialRecording(r.active_seconds)) return false;
     return matchesCourse(course, courseOf(r.id));
   };
   const onPath = await pathSessions;
   const keepAll = (r: ApiRecording) => keep(r) && (!onPath || onPath.has(r.id));
+  /** every listed session at once (≤ COURSE_IDS_MAX: one request, cached for the next pages), filtered and sorted here */
+  const allOf = async (ids: string[]) => {
+    const listed = await listRecordings({ ...base, session_ids: JSON.stringify(ids), limit: String(ids.length), offset: "0" });
+    const value = sortValue[sort];
+    const all = listed.results.filter(keepAll).sort((a, b) => value(b) - value(a));
+    return { results: all.slice(opts.offset, opts.offset + opts.limit), hasNext: all.length > opts.offset + opts.limit };
+  };
 
   let results: ApiRecording[];
   let hasNext: boolean;
-  if (course === "dsa" || course === "sdm-dsa") {
+  if (mine) {
+    // one person: their sessions in the class, newest first (the person check in keep() is moot, and a recording from
+    // before the merge can still carry the old person on it)
+    const ids = mine.ids.filter((id) => matchesCourse(course, courseOf(id)) && (includeStaging || !dsa.get(id)?.staging));
+    if (!ids.length) return { configured: true, recordings: [], hasNext: false, ...filtered };
+    ({ results, hasNext } = await allOf(ids));
+  } else if (course === "dsa" || course === "sdm-dsa") {
     // the recordings API takes the session ids itself, so pages stay full and ordered: ask only for the sessions in the class
     const ids = [...dsa.entries()]
       .filter(([id, v]) => matchesCourse(course, v.course) && (includeStaging || !v.staging))
       .map(([id]) => id)
       .slice(0, COURSE_IDS_MAX);
-    if (!ids.length) return { configured: true, recordings: [], hasNext: false };
-    const listed = await listRecordings({ ...base, session_ids: JSON.stringify(ids), limit: String(opts.limit), offset: String(opts.offset) });
-    results = listed.results.filter(keepAll);
-    hasNext = listed.hasNext;
+    if (!ids.length) return { configured: true, recordings: [], hasNext: false, ...filtered };
+    if (sort === "newest") {
+      const listed = await listRecordings({ ...base, session_ids: JSON.stringify(ids), limit: String(opts.limit), offset: String(opts.offset) });
+      results = listed.results.filter(keepAll);
+      hasNext = listed.hasNext;
+    } else {
+      // with session_ids the API ignores `order` (always newest first), so they're all asked for and sorted here
+      ({ results, hasNext } = await allOf(ids));
+    }
   } else if (course === "all" && includeStaging && !opts.path) {
     const listed = await listRecordings({ ...base, limit: String(opts.limit), offset: String(opts.offset) });
     results = listed.results.filter(keepAll);
@@ -319,6 +372,9 @@ async function computeRecordings(opts: { person?: string | null; path?: string |
       kept.push(...listed.results.filter(keepAll));
       more = listed.hasNext;
     }
+    // each raw page arrives in order, so `kept` already is; a stable sort on the same key guards ties across pages
+    const value = sortValue[sort];
+    kept.sort((a, b) => value(b) - value(a));
     results = kept.slice(opts.offset, opts.offset + opts.limit);
     // (if the scan cap is hit first, older matches beyond it aren't offered)
     hasNext = kept.length > opts.offset + opts.limit;
@@ -328,11 +384,60 @@ async function computeRecordings(opts: { person?: string | null; path?: string |
     results.map((r) => r.id),
     starts.length ? Math.min(...starts) : null
   );
-  return { configured: true, recordings: results.map((r) => mapRecording(r, extras.get(r.id), courseOf(r.id))), hasNext };
+  return { configured: true, recordings: results.map((r) => mapRecording(r, extras.get(r.id), courseOf(r.id))), hasNext, ...filtered };
 }
 
 /** Replay list (Journeys → Recordings, person pages): shared across instances, 60 s. */
 export const getRecordings = sharedCache("journeys_recordings", computeRecordings, { revalidate: 60, maxAge: 900 });
+
+const LEARNERS_MAX = 500;
+
+/**
+ * Signed-in people with replays in the last `days` (the Recordings tab's learner picker): one HogQL query over the
+ * replay table, counted the way the list shows them by default: recordings with real activity, not localhost or
+ * staging, never the owner's test accounts or the QA account. Grouped per session first: the table can hold a
+ * session in several rows, and asking it for first_url without the explicit grouping returns per-row nonsense.
+ */
+async function computeRecordingLearners(days: number): Promise<RecordingLearnersRes> {
+  const rows = await hogql(
+    `SELECT pid, any(email), any(name), count() AS recs, sum(active_ms), sum(dur), max(st) AS last
+      FROM (
+        SELECT session_id,
+            any(person.id) AS pid,
+            lower(coalesce(any(person.properties.email), '')) AS email,
+            any(person.properties.name) AS name,
+            sum(active_milliseconds) AS active_ms,
+            min(start_time) AS st,
+            dateDiff('second', min(start_time), max(end_time)) AS dur,
+            coalesce(argMin(first_url, start_time), '') AS url
+          FROM session_replay_events
+          WHERE start_time > now() - INTERVAL ${days} DAY
+          GROUP BY session_id
+      )
+      WHERE active_ms >= ${MIN_ACTIVE_SECONDS * 1000}
+        AND email != '' AND email NOT IN (${EXCLUDED_EMAILS.map((e) => `'${e}'`).join(", ")}) AND NOT startsWith(email, '${QA_EMAIL_PREFIX}')
+        AND NOT (url LIKE '%://localhost%' OR url LIKE '%://127.0.0.1%' OR url LIKE '%.local%' OR url LIKE '%staging%')
+      GROUP BY pid
+      ORDER BY last DESC
+      LIMIT ${LEARNERS_MAX}`,
+    { name: "recording_learners", ttlMs: 60_000 }
+  );
+  const learners: RecordingLearner[] = rows
+    .filter((r) => isUuid(str(r[0])) && !isExcludedEmail(str(r[1])))
+    .map((r) => ({
+      personId: String(r[0]),
+      email: String(r[1]),
+      name: str(r[2]),
+      recordings: num(r[3]),
+      active: Math.round(num(r[4]) / 1000),
+      duration: num(r[5]),
+      last: iso(r[6]) || "",
+    }));
+  return { configured: true, learners, days, truncated: rows.length >= LEARNERS_MAX };
+}
+
+/** Learner picker on Journeys → Recordings: shared across instances, 2 min. */
+export const getRecordingLearners = sharedCache("journeys_recording_learners", computeRecordingLearners, { revalidate: 120, maxAge: 1800 });
 
 /** Turn on sharing for one recording and return PostHog's embeddable player URL. */
 export async function shareRecording(id: string, enabled = true): Promise<EmbedRes> {

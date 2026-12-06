@@ -255,6 +255,9 @@ function Actions({ id, email, onReset }: { id: string; email: string; onReset: (
         <Link href={`/admin/journeys/person/${encodeURIComponent(id)}`} className="inline-flex min-h-10 items-center border border-line-strong px-3 font-mono text-xs text-fg-2 hover:bg-surface-2 hover:text-fg">
           journey + replays →
         </Link>
+        <Link href={`/admin/journeys?tab=recordings&range=30d&person=${encodeURIComponent(id)}`} title="Every recording of this learner in the last 30 days" className="inline-flex min-h-10 items-center border border-line-strong px-3 font-mono text-xs text-fg-2 hover:bg-surface-2 hover:text-fg">
+          ▶ recordings →
+        </Link>
         <button type="button" onClick={onReset} className="min-h-10 border border-line-strong px-3 font-mono text-xs text-fg-2 hover:border-bad hover:text-bad-text">
           reset…
         </button>

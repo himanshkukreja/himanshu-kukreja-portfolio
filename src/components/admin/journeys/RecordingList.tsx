@@ -4,12 +4,12 @@ import { useState } from "react";
 import { Badge, EmptyState, fmtDate, useNow } from "@/components/admin/ui";
 import type { Recording } from "@/lib/analytics/journeys";
 import { Who, clock, cx, personHref } from "./bits";
-import { activeLabel, filterRecordings, IDLE_NOTE } from "@/lib/analytics/recordingFilter";
+import { activeLabel, filterRecordings, fmtDuration, IDLE_NOTE } from "@/lib/analytics/recordingFilter";
 import { CourseTag } from "./CourseFilter";
 import ReplayPlayer from "./ReplayPlayer";
 
-/** Recordings with an inline player that opens under the row. */
-export default function RecordingList({ recordings: all, showWho = true, empty, includeIdle = false }: { recordings: Recording[]; showWho?: boolean; empty?: string; includeIdle?: boolean }) {
+/** Recordings with an inline player that opens under the row. `emphasis="active"` (sorted by active time) leads with the active time. */
+export default function RecordingList({ recordings: all, showWho = true, empty, includeIdle = false, emphasis = "duration" }: { recordings: Recording[]; showWho?: boolean; empty?: string; includeIdle?: boolean; emphasis?: "duration" | "active" }) {
   const [open, setOpen] = useState<string | null>(null);
   const now = useNow();
   const recordings = filterRecordings(all, includeIdle);
@@ -59,8 +59,8 @@ export default function RecordingList({ recordings: all, showWho = true, empty, 
                 )}
               </div>
               <div className="ml-auto shrink-0 text-right" title={IDLE_NOTE}>
-                <div className="font-display text-xl font-extrabold leading-none tracking-tight text-fg">{clock(r.duration)}</div>
-                <div className="mt-1 font-mono text-[10px] text-fg-4">{activeLabel(r.active, r.duration)}</div>
+                <div className={cx("font-display text-xl font-extrabold leading-none tracking-tight", emphasis === "active" ? "text-signal-text" : "text-fg")}>{clock(emphasis === "active" ? r.active : r.duration)}</div>
+                <div className="mt-1 font-mono text-[10px] text-fg-4">{emphasis === "active" ? `active · ${fmtDuration(r.duration)} total` : activeLabel(r.active, r.duration)}</div>
               </div>
             </div>
             {on && (
