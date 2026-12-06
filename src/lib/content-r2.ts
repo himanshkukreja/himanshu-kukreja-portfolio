@@ -141,6 +141,70 @@ function getNow(key: string, extra: Record<string, string> = {}): Promise<{ stat
   });
 }
 
+/**
+ * Content files never change for a given manifest sha (a release writes a new manifest), so reads are cached under
+ * "<prefix>@<sha>/<key>": first in the isolate (small LRU), then in the colo's Cache API (shared by every isolate in the
+ * data centre, free), and only then from R2. R2 GETs were the biggest line of the Cloudflare bill (Dec 2026: ~14M a
+ * month for ~0.7M page requests, ~18 file reads per render).
+ */
+const MEM_BUDGET = 8 * 1024 * 1024; // isolates get 128 MB and the app already uses most of it
+const mem = new Map<string, Buffer | null>();
+let memBytes = 0;
+function memGet(k: string): Buffer | null | undefined {
+  if (!mem.has(k)) return undefined;
+  const v = mem.get(k)!;
+  mem.delete(k);
+  mem.set(k, v); // most recently used last
+  return v;
+}
+function memSet(k: string, v: Buffer | null) {
+  const size = v ? v.length : 0;
+  if (size > MEM_BUDGET / 8) return;
+  const old = mem.get(k);
+  if (old !== undefined) memBytes -= old ? old.length : 0;
+  mem.set(k, v);
+  memBytes += size;
+  for (const [ok, ov] of mem) {
+    if (memBytes <= MEM_BUDGET && mem.size <= 5000) break;
+    mem.delete(ok);
+    memBytes -= ov ? ov.length : 0;
+  }
+}
+
+type CacheLike = { match(req: string): Promise<Response | undefined>; put(req: string, res: Response): Promise<void> };
+const colo = (): CacheLike | null => {
+  const c = (globalThis as { caches?: { default?: CacheLike } }).caches?.default;
+  return c && typeof c.match === "function" ? c : null;
+};
+const coloUrl = (k: string) => `https://sdm-content.cache/${k.split("/").map(encodeURIComponent).join("/")}`;
+
+/** `load` reads R2 (null = no such object; throws on failure, which is never cached). */
+async function versioned(k: string, load: () => Promise<Buffer | null>): Promise<Buffer | null> {
+  const hit = memGet(k);
+  if (hit !== undefined) return hit;
+  const c = colo();
+  if (c) {
+    try {
+      const r = await c.match(coloUrl(k));
+      if (r) {
+        const body = r.status === 204 ? null : Buffer.from(await r.arrayBuffer());
+        memSet(k, body);
+        return body;
+      }
+    } catch {
+      /* cache unavailable: read R2 */
+    }
+  }
+  const body = await load();
+  memSet(k, body);
+  if (c) {
+    const res = body ? new Response(new Uint8Array(body), { status: 200 }) : new Response(null, { status: 204 });
+    res.headers.set("cache-control", "public, max-age=2592000");
+    await c.put(coloUrl(k), res).catch(() => {});
+  }
+  return body;
+}
+
 /** The prefix's manifest, re-checked at most every CHECK_MS (a 304 when unchanged); null = unavailable. */
 async function loadManifest(prefix: string): Promise<Manifest | null> {
   const slot = slotOf(prefix);
@@ -187,10 +251,12 @@ async function listAt(prefix: string, path: string): Promise<{ kind: "dir"; entr
 }
 
 async function readAt(prefix: string, path: string): Promise<string | null | undefined> {
-  if (!(await loadManifest(prefix))) return undefined;
+  const m = await loadManifest(prefix);
+  if (!m) return undefined;
   try {
-    const res = await get(`${prefix}/files/${path.replace(/^\/+/, "")}`);
-    return res ? res.body.toString("utf8") : null;
+    const key = `${prefix}/files/${path.replace(/^\/+/, "")}`;
+    const body = await versioned(`${prefix}@${m.sha}/files/${path.replace(/^\/+/, "")}`, async () => (await get(key))?.body ?? null);
+    return body ? body.toString("utf8") : null;
   } catch (e) {
     console.warn("[content-r2] read failed, falling back:", (e as Error).message);
     return undefined;
@@ -227,8 +293,9 @@ export async function contentManifest(source: ContentSource, branch = defaultBra
 export async function readContentBundle(source: ContentSource, key: string, branch = defaultBranch(source)): Promise<Buffer | null | undefined> {
   if (!r2ContentConfigured() || !/^(?:bundles\/[0-9a-f]{40}|pages\/v1-[0-9a-f]{40})\.json$/.test(key)) return undefined;
   try {
-    const res = await get(`${contentPrefix(source, branch)}/${key}`);
-    return res ? res.body : null;
+    // bundle keys carry their own sha, so they never change
+    const full = `${contentPrefix(source, branch)}/${key}`;
+    return await versioned(full, async () => (await get(full))?.body ?? null);
   } catch (e) {
     console.warn("[content-r2] bundle read failed, falling back:", (e as Error).message);
     return undefined;
