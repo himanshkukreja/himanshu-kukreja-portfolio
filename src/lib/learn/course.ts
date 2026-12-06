@@ -220,26 +220,22 @@ async function buildCourseMap(courseId: string): Promise<CourseMap> {
 
 // The map is the same for every visitor. Next's data cache shares it across serverless
 // instances (an in-memory cache alone meant a ~2 s GitHub rebuild on most production requests);
-// /api/revalidate-courses clears it via the "course-map" tag. The in-memory layer below
-// de-duplicates concurrent builds within one instance.
+// /api/revalidate-courses clears it via the "course-map" tag. The in-memory layer below keeps
+// the settled map for a minute (Workers: a request must never await a promise another request
+// created — it fails once that request ends — so concurrent misses each read).
 export const COURSE_MAP_TAG = "course-map";
 const buildCached = unstable_cache((courseId: string) => buildCourseMap(courseId), ["course-map-v2"], {
   revalidate: 604800,
   tags: [COURSE_MAP_TAG],
 });
-const cache = new Map<string, { at: number; map: Promise<CourseMap> }>();
+const cache = new Map<string, { at: number; map: CourseMap }>();
 const TTL = 60_000;
 
 export async function getCourseMap(courseId: string = COURSE_ID): Promise<CourseMap | null> {
   if (courseId !== COURSE_ID) return null;
   const hit = cache.get(courseId);
   if (hit && Date.now() - hit.at < TTL) return hit.map;
-  const map = buildCached(courseId);
+  const map = await buildCached(courseId);
   cache.set(courseId, { at: Date.now(), map });
-  try {
-    return await map;
-  } catch (e) {
-    cache.delete(courseId);
-    throw e;
-  }
+  return map;
 }

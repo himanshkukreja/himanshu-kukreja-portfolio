@@ -224,16 +224,19 @@ async function dsaInput(userId: string, events: OutcomeEvent[]): Promise<DsaInpu
   };
 }
 
-const cache = new Map<string, { at: number; p: Promise<Readiness[]> }>();
+// Workers: a request must never await a promise another request created (it fails once that request ends): settled
+// values only, so concurrent misses each read; a read that started before a forget isn't kept. A partial gather is served, not kept.
+const cache = new Map<string, { at: number; v: Readiness[] }>();
+let forgets = 0;
 
 /** The learner's estimate for each track asked for (a track whose content didn't load is left out). */
-export function loadReadiness(userId: string, tracks: Track[]): Promise<Readiness[]> {
+export async function loadReadiness(userId: string, tracks: Track[]): Promise<Readiness[]> {
   const key = `${userId}|${tracks.join(",")}`;
   const hit = cache.get(key);
-  if (hit && Date.now() - hit.at < 60_000) return hit.p;
-  const p = (async () => {
+  if (hit && Date.now() - hit.at < 60_000) return hit.v;
+  const seen = forgets;
+  const { out: v, partial } = await (async () => {
     const g = await gather(userId);
-    if (g.partial) setTimeout(() => cache.get(key)?.p === p && cache.delete(key), 0);
     const out: Readiness[] = [];
     for (const t of tracks) {
       if (t === "sdm") {
@@ -247,14 +250,15 @@ export function loadReadiness(userId: string, tracks: Track[]): Promise<Readines
         if (x) out.push(dsaReadiness(x));
       }
     }
-    return out;
+    return { out, partial: g.partial };
   })();
-  cache.set(key, { at: Date.now(), p });
+  if (partial || seen !== forgets) return v;
+  cache.set(key, { at: Date.now(), v });
   if (cache.size > 500) cache.delete(cache.keys().next().value as string);
-  p.catch(() => cache.delete(key));
-  return p;
+  return v;
 }
 
 export const forgetReadiness = (userId: string) => {
+  forgets++;
   for (const k of cache.keys()) if (k.startsWith(`${userId}|`)) cache.delete(k);
 };

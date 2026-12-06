@@ -116,14 +116,14 @@ test("loader: reads a commit's bundle once, falls back on any failure, retries l
 
   const [a, b] = await Promise.all([load(), load()]);
   assert.equal(a?.sha, SHA);
-  assert.equal(a, b);
-  assert.equal(reads.length, 1, "concurrent callers share one read");
+  assert.deepEqual(a, b);
+  assert.equal(reads.length, 2, "concurrent misses each read (Workers: no promise shared across requests)");
   await load();
-  assert.equal(reads.length, 1, "kept for the commit");
+  assert.equal(reads.length, 2, "kept for the commit");
 
   manifest = { sha: two.ref.sha, bundle: two.ref };
   assert.equal((await load())?.sha, two.ref.sha, "a new commit's manifest: its own bundle");
-  assert.equal(reads.length, 2);
+  assert.equal(reads.length, 3);
 
   manifest = { sha: "e".repeat(40), bundle: undefined };
   assert.equal(await load(), null, "a manifest without a bundle: none, never the previous commit's");
@@ -211,7 +211,7 @@ test("page bundles: named in the manifest's bundle entry, checked, and what they
   assert.equal(pageDirOf("generated/traces/x.json"), null);
 });
 
-test("page loader: one read per folder version, shared, retried after a failure, oldest dropped past its limit", async () => {
+test("page loader: one read per folder version, kept, retried after a failure, oldest dropped past its limit", async () => {
   const page = makePage();
   let t = 1_000;
   const reads = [];
@@ -219,13 +219,15 @@ test("page loader: one read per folder version, shared, retried after a failure,
   const load = pageLoader({ read: async (k) => (reads.push(k), store[k] ?? null), now: () => t, retryMs: 60_000, max: 2 });
   const [a, b] = await Promise.all([load(page.ref, LESSON), load(page.ref, LESSON)]);
   assert.ok(a);
-  assert.equal(a, b);
-  assert.equal(reads.length, 1, "concurrent reads share one");
+  assert.deepEqual(a, b);
+  assert.equal(reads.length, 2, "concurrent misses each read (Workers: no promise shared across requests)");
+  await load(page.ref, LESSON);
+  assert.equal(reads.length, 2, "then kept");
 
   const gone = { ...page.ref, key: `pages/v1-${"c".repeat(40)}.json` };
   assert.equal(await load(gone, LESSON), null, "missing object: null (the files are read one by one)");
   assert.equal(await load(gone, LESSON), null);
-  assert.equal(reads.length, 2, "no retry within the minute");
+  assert.equal(reads.length, 3, "no retry within the minute");
   store = { ...store, [gone.key]: page.body };
   t += 61_000;
   assert.ok(await load(gone, LESSON), "retried after a minute");

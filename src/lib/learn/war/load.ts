@@ -122,16 +122,22 @@ const cached = unstable_cache(() => build(), ["war-stories-v2"], { revalidate: 6
  * spent ~90 s of CPU, Nov 2026): this instance keeps the parsed set for a minute.
  */
 const MEMO_MS = 60_000;
-const gw = globalThis as typeof globalThis & { __sdWarData?: { at: number; p: Promise<Built> } };
+// Workers: a request must never await a promise another request created (it fails once that request ends): the settled data only.
+const gw = globalThis as typeof globalThis & { __sdWarData?: { at: number; v: Built } };
 
 async function data(): Promise<Built> {
   // local content (SDM_LOCAL_DIR) is read fresh in development so edits show up on reload
   if (process.env.SDM_LOCAL_DIR && process.env.NODE_ENV !== "production") return build().catch(fail);
   const hit = gw.__sdWarData;
-  if (hit && Date.now() - hit.at < MEMO_MS) return hit.p;
-  const p = cached().catch(fail);
-  gw.__sdWarData = { at: Date.now(), p };
-  return p;
+  if (hit && Date.now() - hit.at < MEMO_MS) return hit.v;
+  let v: Built;
+  try {
+    v = await cached();
+  } catch (e) {
+    return fail(e);
+  }
+  gw.__sdWarData = { at: Date.now(), v };
+  return v;
 }
 
 function fail(e: unknown): Built {

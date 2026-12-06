@@ -11,7 +11,9 @@ import { parseMCQMarkdown } from "@/lib/mcq-parser";
 import type { CertCourse, TrialKey } from "./core";
 
 const TTL = 10 * 60_000;
-const cache = new Map<string, { at: number; key: Promise<TrialKey> }>();
+// Workers: a request must never await a promise another request created (it fails once that request ends), so only
+// settled values are shared across requests; concurrent misses each compute.
+const cache = new Map<string, { at: number; key: TrialKey }>();
 
 async function loadKey(week: string, slug: string): Promise<TrialKey> {
   const data = await getLearningResource(week, slug);
@@ -30,13 +32,12 @@ async function loadKey(week: string, slug: string): Promise<TrialKey> {
   return key;
 }
 
-function keyFor(week: string, slug: string): Promise<TrialKey> {
+async function keyFor(week: string, slug: string): Promise<TrialKey> {
   const id = `${week}/${slug}`;
   const hit = cache.get(id);
   if (hit && Date.now() - hit.at < TTL) return hit.key;
-  const key = loadKey(week, slug);
+  const key = await loadKey(week, slug);
   cache.set(id, { at: Date.now(), key });
-  key.catch(() => cache.delete(id));
   return key;
 }
 

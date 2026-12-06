@@ -61,18 +61,17 @@ async function distinctVisitors(apply: (q: ReturnType<typeof base>) => ReturnTyp
 }
 const base = () => supabase.from("analytics_events").select("visitor_id");
 
-const cache = new Map<string, { at: number; p: Promise<unknown> }>();
-function cached<T>(key: string, ttl: number, fn: () => Promise<T>): Promise<T> {
+// Workers: a request must never await a promise another request created (it fails once that request ends), so only
+// settled values are shared across requests; concurrent misses each compute.
+const cache = new Map<string, { at: number; v: unknown }>();
+async function cached<T>(key: string, ttl: number, fn: () => Promise<T>): Promise<T> {
   const now = Date.now();
   const hit = cache.get(key);
-  if (hit && now - hit.at < ttl) return hit.p as Promise<T>;
+  if (hit && now - hit.at < ttl) return hit.v as T;
   if (cache.size > 40) for (const [k, v] of cache) if (now - v.at > ttl) cache.delete(k);
-  const p = fn().catch((e) => {
-    cache.delete(key);
-    throw e;
-  });
-  cache.set(key, { at: now, p });
-  return p;
+  const v = await fn();
+  cache.set(key, { at: Date.now(), v });
+  return v;
 }
 
 /** Visitor ids that ever carried this (admin) user id — "exclude my visits". */

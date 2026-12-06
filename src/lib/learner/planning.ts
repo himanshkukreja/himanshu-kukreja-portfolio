@@ -70,12 +70,16 @@ type Facts = {
   dsaOn: boolean;
 };
 
-const factsCache = new Map<string, { at: number; p: Promise<Facts> }>();
+// Workers: a request must never await a promise another request created (it fails once that request ends): settled
+// values only, so concurrent misses each read; a read that started before a forget isn't kept.
+const factsCache = new Map<string, { at: number; v: Facts }>();
+let forgets = 0;
 
-export function learnerFacts(userId: string): Promise<Facts> {
+export async function learnerFacts(userId: string): Promise<Facts> {
   const hit = factsCache.get(userId);
-  if (hit && Date.now() - hit.at < 30_000) return hit.p;
-  const p = (async (): Promise<Facts> => {
+  if (hit && Date.now() - hit.at < 30_000) return hit.v;
+  const seen = forgets;
+  const v = await (async (): Promise<Facts> => {
     const [map, prof, rows, events, draw, dsa] = await Promise.all([
       getCourseMap(COURSE_ID).catch(() => null),
       supabase.from("user_profiles").select("game_done, game_flags").eq("id", userId).maybeSingle(),
@@ -111,13 +115,16 @@ export function learnerFacts(userId: string): Promise<Facts> {
     const dsaOn = DSA_FULL || dsaSolved.size > 0 || dsaConceptsDone.size > 0 || !!draw?.subs.length;
     return { map, flags, done, raw: { profile: { game_done: done }, rows: lrows, trials: [], cards: [], flags }, sdmDone, sdmPct, events, dsa, dsaSolved, dsaConceptsDone, dsaOn };
   })();
-  factsCache.set(userId, { at: Date.now(), p });
+  if (seen !== forgets) return v;
+  factsCache.set(userId, { at: Date.now(), v });
   if (factsCache.size > 500) factsCache.delete(factsCache.keys().next().value as string);
-  p.catch(() => factsCache.delete(userId));
-  return p;
+  return v;
 }
 
-export const forgetPlanning = (userId: string) => factsCache.delete(userId);
+export const forgetPlanning = (userId: string) => {
+  forgets++;
+  return factsCache.delete(userId);
+};
 
 const allLessons = (map: CourseMap | null): CourseLesson[] =>
   map ? [...map.weeks.flatMap((w) => [...w.lessons, ...(w.boss ? [w.boss] : [])]), ...map.sideQuests, ...(map.problems ?? []), ...(map.lld ?? [])] : [];

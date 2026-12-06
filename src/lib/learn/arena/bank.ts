@@ -33,12 +33,14 @@ export type BankQuestion = {
 export type Bank = { questions: BankQuestion[]; byId: Map<string, BankQuestion>; builtAt: number; quizzes: number; trials: number };
 
 const TTL = 10 * 60_000;
+// Workers: a request must never await a promise another request created (it fails once that request ends), so only
+// settled values are shared across requests; concurrent misses each compute.
 const g = globalThis as typeof globalThis & {
-  __sdArenaBank?: { at: number; p: Promise<Bank> };
+  __sdArenaBank?: { at: number; v: Bank };
   __sdArenaBankOk?: Bank;
   __sdArenaBankBuilding?: boolean;
   /** one week's questions at a time (getWeekQuestions), until the whole bank is built */
-  __sdArenaWeeks?: Map<string, { at: number; p: Promise<BankQuestion[]> }>;
+  __sdArenaWeeks?: Map<string, { at: number; v: BankQuestion[] }>;
 };
 
 const weekCode = (week: string) => {
@@ -147,24 +149,20 @@ export async function getWeekQuestions(week: string): Promise<BankQuestion[]> {
   if (whole) return whole.questions.filter((q) => q.week === week);
   const weeks = (g.__sdArenaWeeks ??= new Map());
   const hit = weeks.get(week);
-  if (hit && Date.now() - hit.at < TTL) return hit.p;
-  const p = (async () => {
+  if (hit && Date.now() - hit.at < TTL) return hit.v;
+  const v = await (async () => {
     const resources = (await getAllLearningResources()).filter((r) => r.course === COURSE_ID && r.week === week);
     return (await Promise.all(resources.map(questionsOf))).flat().sort((a, b) => a.id.localeCompare(b.id));
   })();
-  const entry = { at: Date.now(), p };
-  weeks.set(week, entry);
+  weeks.set(week, { at: Date.now(), v });
   if (weeks.size > 40) weeks.delete(weeks.keys().next().value as string);
-  p.catch(() => {
-    if (weeks.get(week) === entry) weeks.delete(week);
-  });
-  return p;
+  return v;
 }
 
 /** Cached for TTL, then stale-while-revalidate: the last good bank is served while a new one builds. */
 export async function getQuestionBank(): Promise<Bank> {
   const hit = g.__sdArenaBank;
-  if (hit && Date.now() - hit.at < TTL) return hit.p;
+  if (hit && Date.now() - hit.at < TTL) return hit.v;
   const stale = g.__sdArenaBankOk;
   if (stale) {
     // keep serving the last good bank; refresh once in the background
@@ -174,7 +172,7 @@ export async function getQuestionBank(): Promise<Bank> {
         build()
           .then((b) => {
             g.__sdArenaBankOk = b;
-            g.__sdArenaBank = { at: Date.now(), p: Promise.resolve(b) };
+            g.__sdArenaBank = { at: Date.now(), v: b };
           })
           .catch(() => {})
           .finally(() => (g.__sdArenaBankBuilding = false)),
@@ -182,11 +180,8 @@ export async function getQuestionBank(): Promise<Bank> {
     }
     return stale;
   }
-  const p = build();
-  const entry = { at: Date.now(), p };
-  g.__sdArenaBank = entry;
-  p.then((b) => (g.__sdArenaBankOk = b)).catch(() => {
-    if (g.__sdArenaBank === entry) g.__sdArenaBank = undefined;
-  });
-  return p;
+  const v = await build();
+  g.__sdArenaBank = { at: Date.now(), v };
+  g.__sdArenaBankOk = v;
+  return v;
 }

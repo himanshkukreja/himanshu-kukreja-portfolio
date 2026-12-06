@@ -28,17 +28,22 @@ import { featureBrief, type FeatureBrief, type FeatureBriefOpts } from "./featur
 
 /* ------------------------------------------------------------------ the rows */
 
-const rowsCache = new Map<string, { at: number; p: Promise<DsaLearnerRaw> }>();
+// Workers: a request must never await a promise another request created (it fails once that request ends): settled
+// values only, so concurrent misses each read; a read that started before a forget isn't kept.
+const rowsCache = new Map<string, { at: number; v: DsaLearnerRaw }>();
+let forgets = 0;
 
 export function forgetDsaRows(userId: string) {
+  forgets++;
   rowsCache.delete(userId);
 }
 
 /** A missing table (a migration not applied) or a failed read counts as no rows. */
-export function dsaRows(userId: string): Promise<DsaLearnerRaw> {
+export async function dsaRows(userId: string): Promise<DsaLearnerRaw> {
   const hit = rowsCache.get(userId);
-  if (hit && Date.now() - hit.at < 60_000) return hit.p;
-  const p = (async (): Promise<DsaLearnerRaw> => {
+  if (hit && Date.now() - hit.at < 60_000) return hit.v;
+  const seen = forgets;
+  const v = await (async (): Promise<DsaLearnerRaw> => {
     const [prof, lp, subs, prog] = await Promise.all([
       supabase.from("user_profiles").select("game_done, game_flags").eq("id", userId).maybeSingle(),
       supabase.from("learning_progress").select("week, lesson_slug, status").eq("user_id", userId).eq("course_id", DSA_COURSE_ID).limit(5000),
@@ -55,10 +60,10 @@ export function dsaRows(userId: string): Promise<DsaLearnerRaw> {
       prog: (prog.error ? [] : (prog.data ?? [])) as DsaLearnerRaw["prog"],
     };
   })();
-  rowsCache.set(userId, { at: Date.now(), p });
+  if (seen !== forgets) return v;
+  rowsCache.set(userId, { at: Date.now(), v });
   if (rowsCache.size > 500) rowsCache.delete(rowsCache.keys().next().value as string);
-  p.catch(() => rowsCache.delete(userId));
-  return p;
+  return v;
 }
 
 /* ------------------------------------------------------------------ the index (titles, concepts, modules) */

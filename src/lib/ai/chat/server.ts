@@ -28,11 +28,15 @@ const isMissing = (e: { code?: string; message?: string } | null) => !!e && (["4
 
 /** One learner's raw progress and saved paths, kept a minute per instance (a chat sends a few messages a minute). */
 type Raw = { raw: ProgressRaw; flags: Record<string, unknown>; name: string | null };
-const cache = new Map<string, { at: number; p: Promise<Raw> }>();
-function loadRaw(userId: string): Promise<Raw> {
+// Workers: a request must never await a promise another request created (it fails once that request ends): settled
+// values only, so concurrent misses each read; a read that started before a forget isn't kept.
+const cache = new Map<string, { at: number; v: Raw }>();
+let forgets = 0;
+async function loadRaw(userId: string): Promise<Raw> {
   const hit = cache.get(userId);
-  if (hit && Date.now() - hit.at < 60_000) return hit.p;
-  const p = (async () => {
+  if (hit && Date.now() - hit.at < 60_000) return hit.v;
+  const seen = forgets;
+  const v = await (async () => {
     // DSA Mastery's record beside the rest (it reads its own game_done; a late or failed read leaves it out)
     const dsaP = within(dsaRecord(userId), DSA_WAIT_MS, null, "dsa record");
     // the outcome log (graded results), named from the course content; memory off: none
@@ -61,10 +65,10 @@ function loadRaw(userId: string): Promise<Raw> {
       name: learnerFirstName(prof?.full_name),
     };
   })();
-  cache.set(userId, { at: Date.now(), p });
+  if (seen !== forgets) return v;
+  cache.set(userId, { at: Date.now(), v });
   if (cache.size > 500) cache.delete(cache.keys().next().value as string);
-  p.catch(() => cache.delete(userId));
-  return p;
+  return v;
 }
 
 /**
@@ -96,7 +100,10 @@ async function outcomeLines(userId: string): Promise<string[] | null> {
 }
 
 /** After a save, the next message should see it. */
-export const forgetProgress = (userId: string) => cache.delete(userId);
+export const forgetProgress = (userId: string) => {
+  forgets++;
+  return cache.delete(userId);
+};
 
 /**
  * How long a message waits for each thing it loads before going on without it (a cold server builds them on first use;

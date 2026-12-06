@@ -22,13 +22,20 @@ import { eventRow, type EventCourse, type NewEvent, type OutcomeEvent } from "./
 
 const isMissing = (e: { code?: string; message?: string } | null) => !!e && (["42P01", "42703", "PGRST204", "PGRST205"].includes(e.code || "") || /does not exist|could not find the/i.test(e.message || ""));
 
-const cache = new Map<string, { at: number; p: Promise<OutcomeEvent[]> }>();
-export const forgetOutcomes = (userId: string) => cache.delete(userId);
+// Workers: a request must never await a promise another request created (it fails once that request ends): settled
+// values only, so concurrent misses each read; a read that started before a forget isn't kept.
+const cache = new Map<string, { at: number; v: OutcomeEvent[] }>();
+let forgets = 0;
+export const forgetOutcomes = (userId: string) => {
+  forgets++;
+  return cache.delete(userId);
+};
 
-export function loadOutcomes(userId: string): Promise<OutcomeEvent[]> {
+export async function loadOutcomes(userId: string): Promise<OutcomeEvent[]> {
   const hit = cache.get(userId);
-  if (hit && Date.now() - hit.at < 30_000) return hit.p;
-  const p = (async () => {
+  if (hit && Date.now() - hit.at < 30_000) return hit.v;
+  const seen = forgets;
+  const v = await (async () => {
     const since = new Date(Date.now() - 120 * 86_400_000).toISOString();
     const { data, error } = await supabase.from("learner_outcomes").select("course, kind, ref, outcome, detail, at").eq("user_id", userId).gte("at", since).order("at", { ascending: false }).limit(200);
     if (error) {
@@ -37,10 +44,10 @@ export function loadOutcomes(userId: string): Promise<OutcomeEvent[]> {
     }
     return ((data ?? []) as { course: EventCourse; kind: OutcomeEvent["kind"]; ref: string; outcome: string | null; detail: OutcomeEvent["detail"] | null; at: string }[]).map((r) => ({ ...r, detail: r.detail ?? {}, at: Date.parse(r.at) || 0 }));
   })();
-  cache.set(userId, { at: Date.now(), p });
+  if (seen !== forgets) return v;
+  cache.set(userId, { at: Date.now(), v });
   if (cache.size > 500) cache.delete(cache.keys().next().value as string);
-  p.catch(() => cache.delete(userId));
-  return p;
+  return v;
 }
 
 /** Whether outcomes may be noted for this request: no GPC or opt-out, memory on. */

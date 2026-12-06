@@ -28,14 +28,15 @@ import { request } from "https";
 
 /** `bundle`: the manifest's optional bundle entry, as written (DSA Mastery: src/lib/dsa/bundle.ts checks it). */
 type Manifest = { sha: string; dirs: Map<string, string[]>; bundle: unknown; checkedAt: number; etag: string | null };
-type ManifestSlot = { manifest: Manifest | null; loading: Promise<Manifest | null> | null; failedAt: number };
+// Workers: a request must never await a promise another request created (it fails once that request ends): a check in progress is not shared; concurrent misses each check.
+type ManifestSlot = { manifest: Manifest | null; failedAt: number };
 
 const CHECK_MS = 60_000;
 /** One slot per key prefix: "<branch>" for System Design Mastery, "dsa/<branch>" for DSA Mastery. */
 const slots = new Map<string, ManifestSlot>();
 const slotOf = (prefix: string): ManifestSlot => {
   let s = slots.get(prefix);
-  if (!s) slots.set(prefix, (s = { manifest: null, loading: null, failedAt: 0 }));
+  if (!s) slots.set(prefix, (s = { manifest: null, failedAt: 0 }));
   return s;
 };
 
@@ -145,8 +146,7 @@ async function loadManifest(prefix: string): Promise<Manifest | null> {
   const slot = slotOf(prefix);
   if (slot.manifest && Date.now() - slot.manifest.checkedAt < CHECK_MS) return slot.manifest;
   if (!slot.manifest && Date.now() - slot.failedAt < 60_000) return null;
-  if (slot.loading) return slot.loading;
-  slot.loading = (async () => {
+  return (async () => {
     try {
       const res = await get(`${prefix}/manifest.json`, slot.manifest?.etag ? { "if-none-match": slot.manifest.etag } : {});
       if (!res) throw new Error("no manifest");
@@ -161,11 +161,8 @@ async function loadManifest(prefix: string): Promise<Manifest | null> {
       slot.failedAt = Date.now();
       console.warn("[content-r2] unavailable, falling back:", (e as Error).message);
       return slot.manifest; // a stale manifest beats none
-    } finally {
-      slot.loading = null;
     }
   })();
-  return slot.loading;
 }
 
 /** Directory entries ("name" for files, "name/" for folders), or a file marker; null = not served from R2. */

@@ -15,11 +15,13 @@ import { SmartEngine, transcriptDocs } from "./engine";
 import { SMART_SEARCH_PUBLIC } from "./flag";
 import { rowToDoc, type DocIndex } from "./types";
 import { buildDocIndex, INDEX_PARTS, type IndexPart } from "./build";
-import { isProductionDeploy, selfFetch } from "@/lib/platform";
+import { background, isProductionDeploy, selfFetch } from "@/lib/platform";
 import { LocalSearch, RemoteSearch, type SearchApi } from "./api";
 
 const TTL = 15 * 60_000;
-type EngineState = { at: number; engine: Promise<SmartEngine>; refreshing: boolean } | null;
+// Workers: a request must never await a promise another request created (it fails once that request ends): the settled
+// engine only; concurrent cold misses each load.
+type EngineState = { at: number; engine: SmartEngine; refreshing: boolean } | null;
 // on globalThis, not in this module: every route bundled into the same server process (/api/search/smart and the
 // course chat, in `next dev` or `next start`) shares one engine instead of each building its own at the same time
 const g = globalThis as typeof globalThis & { __sdSmartEngine?: EngineState };
@@ -57,18 +59,16 @@ export async function getEngine(origin: string): Promise<SmartEngine> {
     // stale: answer from the old engine, swap in the new one when it's ready
     const old = state;
     old.refreshing = true;
-    load(origin)
-      .then((e) => (g.__sdSmartEngine = { at: Date.now(), engine: Promise.resolve(e), refreshing: false }))
-      .catch(() => (old.refreshing = false));
+    background(
+      load(origin)
+        .then((e) => void (g.__sdSmartEngine = { at: Date.now(), engine: e, refreshing: false }))
+        .catch(() => void (old.refreshing = false)),
+    );
     return old.engine;
   }
   if (state) return state.engine;
-  const engine = load(origin);
-  const entry = { at: Date.now(), engine, refreshing: false };
-  g.__sdSmartEngine = entry;
-  engine.catch(() => {
-    if (g.__sdSmartEngine === entry) g.__sdSmartEngine = null;
-  });
+  const engine = await load(origin);
+  g.__sdSmartEngine = { at: Date.now(), engine, refreshing: false };
   return engine;
 }
 

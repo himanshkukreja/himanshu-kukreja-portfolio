@@ -75,7 +75,9 @@ export function parseBundle(body: string | Uint8Array, ref: BundleRef): DsaBundl
  * The bundle of the current manifest, read once per commit: `manifest()` gives the manifest's { sha, bundle } (or null),
  * `read(key)` the object's bytes (null: no such object, undefined: unreadable). Resolves to null whenever the bundle
  * can't be used, so callers read the files one by one; a failed bundle is tried again after `retryMs`, and a new
- * commit's manifest names a new bundle, so an old commit's bundle is never served.
+ * commit's manifest names a new bundle, so an old commit's bundle is never served. Workers: a request must never await a
+ * promise another request created (it fails once that request ends), so only the settled bundle is kept; concurrent
+ * misses each read.
  */
 export function bundleLoader(deps: {
   manifest: () => Promise<{ sha?: unknown; bundle?: unknown } | null>;
@@ -86,14 +88,14 @@ export function bundleLoader(deps: {
 }): () => Promise<DsaBundle | null> {
   const now = deps.now || Date.now;
   const retryMs = deps.retryMs ?? 60_000;
-  let slot: { sha: string; bundle: Promise<DsaBundle | null>; failedAt: number | null } | null = null;
+  let slot: { sha: string; bundle: DsaBundle | null; failedAt: number | null } | null = null;
   return async () => {
     const ref = bundleRefOf(await deps.manifest().catch(() => null));
     if (!ref) return null;
     const cur = slot;
     if (cur && cur.sha === ref.sha && !(cur.failedAt !== null && now() - cur.failedAt > retryMs)) return cur.bundle;
-    const next: NonNullable<typeof slot> = { sha: ref.sha, failedAt: null, bundle: Promise.resolve(null) };
-    next.bundle = (async () => {
+    const next: NonNullable<typeof slot> = { sha: ref.sha, failedAt: null, bundle: null };
+    next.bundle = await (async () => {
       const t0 = now();
       const body = await deps.read(ref.key);
       const b = body ? parseBundle(body, ref) : null;
@@ -180,8 +182,9 @@ export function parsePageBundle(body: string | Uint8Array, ref: PageRef, dir: st
 
 /**
  * Page bundles read once per isolate and object (the key names the folder's content, so a kept one is never stale),
- * at most `max` held (the oldest go first, ~130 KB each). Concurrent reads of a folder share one read; a failed one
- * (missing, unreadable, checks failed) resolves to null and is tried again after `retryMs`.
+ * at most `max` held (the oldest go first, ~130 KB each). Concurrent misses of a folder each read (Workers: a request
+ * must never await a promise another request created; it fails once that request ends), so only settled bundles are
+ * held; a failed one (missing, unreadable, checks failed) resolves to null and is tried again after `retryMs`.
  */
 export function pageLoader(deps: {
   read: (key: string) => Promise<Uint8Array | string | null | undefined>;
@@ -193,17 +196,17 @@ export function pageLoader(deps: {
   const now = deps.now || Date.now;
   const retryMs = deps.retryMs ?? 60_000;
   const max = deps.max ?? 48;
-  const held = new Map<string, { p: Promise<PageBundle | null>; failedAt: number | null }>();
-  return (ref, dir) => {
+  const held = new Map<string, { v: PageBundle | null; failedAt: number | null }>();
+  return async (ref, dir) => {
     const id = `${ref.key}|${dir}`;
     const cur = held.get(id);
     if (cur && !(cur.failedAt !== null && now() - cur.failedAt > retryMs)) {
       held.delete(id);
       held.set(id, cur); // most recently used last
-      return cur.p;
+      return cur.v;
     }
-    const slot: { p: Promise<PageBundle | null>; failedAt: number | null } = { p: Promise.resolve(null), failedAt: null };
-    slot.p = (async () => {
+    const slot: { v: PageBundle | null; failedAt: number | null } = { v: null, failedAt: null };
+    slot.v = await (async () => {
       const body = await deps.read(ref.key);
       const b = body ? parsePageBundle(body, ref, dir) : null;
       if (!b) {
@@ -218,7 +221,7 @@ export function pageLoader(deps: {
     held.delete(id);
     held.set(id, slot);
     while (held.size > max) held.delete(held.keys().next().value as string);
-    return slot.p;
+    return slot.v;
   };
 }
 
@@ -264,27 +267,22 @@ export function blurbOf(md: string, max = 220): string {
 
 /**
  * Per-isolate results keyed by content commit: an index computed from bundle `sha` is kept until the content changes,
- * then every entry goes at once. A failed computation isn't kept. Promises, so concurrent callers share one run.
+ * then every entry goes at once. A failed computation isn't kept. Settled values only (Workers: a request must never
+ * await a promise another request created; it fails once that request ends), so concurrent misses each run.
  */
 export function versionedMemo() {
   let version = "";
-  const items = new Map<string, Promise<unknown>>();
+  const items = new Map<string, unknown>();
   return {
-    get<R>(v: string, key: string, run: () => Promise<R>): Promise<R> {
+    async get<R>(v: string, key: string, run: () => Promise<R>): Promise<R> {
       if (v !== version) {
         version = v;
         items.clear();
       }
-      let p = items.get(key) as Promise<R> | undefined;
-      if (!p) {
-        const made = run();
-        p = made;
-        items.set(key, made);
-        made.catch(() => {
-          if (items.get(key) === made) items.delete(key);
-        });
-      }
-      return p;
+      if (items.has(key)) return items.get(key) as R;
+      const value = await run();
+      if (v === version) items.set(key, value); // not when the commit changed while it ran
+      return value;
     },
     get size() {
       return items.size;

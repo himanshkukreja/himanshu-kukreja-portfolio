@@ -31,16 +31,17 @@ const CORE: ReadonlySet<Kind> = new Set<Kind>(["lesson", "section", "concept", "
 const MAX_TOPICS = 300;
 const TTL = 5 * 60_000;
 
-const memo = new Map<string, { at: number; report: Promise<GapReport> }>();
+// Workers: a request must never await a promise another request created (it fails once that request ends), so only
+// settled values are shared across requests; concurrent misses each compute.
+const memo = new Map<string, { at: number; report: GapReport }>();
 
-function memoReport(opts: { days: number; origin: string; fresh?: boolean }): Promise<GapReport> {
+async function memoReport(opts: { days: number; origin: string; fresh?: boolean }): Promise<GapReport> {
   const sample = gapFixtures();
   const k = `${opts.days}|${sample}`;
   const hit = memo.get(k);
   if (hit && !opts.fresh && Date.now() - hit.at < TTL) return hit.report;
-  const report = build(opts.days, opts.origin, sample);
+  const report = await build(opts.days, opts.origin, sample);
   memo.set(k, { at: Date.now(), report });
-  report.catch(() => memo.delete(k));
   return report;
 }
 

@@ -33,17 +33,17 @@ const CACHE = { revalidate: 604800, tags: [DSA_CONTENT_TAG] };
 /** A data-cache item (skipped while developing against DSA_LOCAL_DIR), plus a per-isolate copy for `memoMs`. */
 function cached<A extends string[], R>(fn: (...a: A) => Promise<R>, key: string, memoMs = 10 * 60_000): (...a: A) => Promise<R> {
   const c = unstable_cache(fn, [key], CACHE);
-  const memo = new Map<string, { at: number; p: Promise<R> }>();
-  return (...a: A) => {
+  // Workers: a request must never await a promise another request created (it fails once that request ends): settled values only.
+  const memo = new Map<string, { at: number; v: R }>();
+  return async (...a: A) => {
     const k = a.join("|");
     const ttl = dsaFresh() ? 30_000 : memoMs;
     const hit = memo.get(k);
-    if (hit && Date.now() - hit.at < ttl) return hit.p;
-    const p = dsaFresh() ? fn(...a) : c(...a);
-    memo.set(k, { at: Date.now(), p });
+    if (hit && Date.now() - hit.at < ttl) return hit.v;
+    const v = await (dsaFresh() ? fn(...a) : c(...a));
+    memo.set(k, { at: Date.now(), v });
     if (memo.size > 200) memo.delete(memo.keys().next().value as string);
-    p.catch(() => memo.delete(k));
-    return p;
+    return v;
   };
 }
 

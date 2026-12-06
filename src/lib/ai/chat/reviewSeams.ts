@@ -9,19 +9,20 @@ import { buildStudyPlan } from "@/lib/learn/study-plan";
 import type { DueItem, PlanInput, PlanStep } from "./tools";
 
 /** One learner's due reviews, kept two minutes per instance: the chat's warm-up (when it opens), its first message's
- *  nudge and the get_due_reviews tool share one read. */
-const due = new Map<string, { at: number; p: Promise<DueItem[] | null> }>();
+ *  nudge and the get_due_reviews tool share one read. Workers: a request must never await a promise another request
+ *  created (it fails once that request ends), so only the settled result is kept; concurrent misses each read. */
+const due = new Map<string, { at: number; v: DueItem[] | null }>();
 const DUE_TTL = 2 * 60_000;
 
-export function dueReviewsFor(userId: string): Promise<DueItem[] | null> {
+export async function dueReviewsFor(userId: string): Promise<DueItem[] | null> {
   const hit = due.get(userId);
-  if (hit && Date.now() - hit.at < DUE_TTL) return hit.p;
-  const p = getDueReviews({ userId, limit: 8 })
+  if (hit && Date.now() - hit.at < DUE_TTL) return hit.v;
+  const v = await getDueReviews({ userId, limit: 8 })
     .then((r) => r.items.map((i) => ({ kind: i.kind, id: i.id, title: i.title, href: i.href, why: i.why, dueAt: i.dueAt })))
     .catch(() => null);
-  due.set(userId, { at: Date.now(), p });
+  due.set(userId, { at: Date.now(), v });
   if (due.size > 500) due.delete(due.keys().next().value as string);
-  return p;
+  return v;
 }
 
 /** Each item's first study day (a step split across days starts on its first). */

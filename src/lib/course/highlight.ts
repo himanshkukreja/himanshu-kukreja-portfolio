@@ -60,11 +60,13 @@ function onigWasm(): Promise<unknown> {
 }
 
 // Cached on globalThis so dev-mode module re-evaluation (HMR / per-route compiles) reuses one highlighter.
-const cache = globalThis as typeof globalThis & { __sdShikiHighlighter?: Promise<HighlighterCore> | null };
+// Workers: a request must never await a promise another request created (it fails once that request ends): the settled
+// highlighter only; concurrent misses each create one and the first to finish is kept.
+const cache = globalThis as typeof globalThis & { __sdShikiHighlighter?: HighlighterCore | null };
 
-function getHighlighter(): Promise<HighlighterCore> {
+async function getHighlighter(): Promise<HighlighterCore> {
   if (!cache.__sdShikiHighlighter) {
-    cache.__sdShikiHighlighter = (async () => {
+    const hl = await (async () => {
       const [{ createHighlighterCore }, { createOnigurumaEngine }] = await Promise.all([import("shiki/core"), import("shiki/engine/oniguruma")]);
       // Oniguruma (WASM), not shiki's JavaScript regex engine: the JS engine took ~37 s of CPU on one lab
       // page's TypeScript (the JS/TS grammars' lookbehind-heavy regexes), oniguruma under a second.
@@ -73,10 +75,9 @@ function getHighlighter(): Promise<HighlighterCore> {
         langs: [],
         engine: createOnigurumaEngine(onigWasm() as Parameters<typeof createOnigurumaEngine>[0]),
       });
-    })().catch((err) => {
-      cache.__sdShikiHighlighter = null;
-      throw err;
-    });
+    })();
+    if (cache.__sdShikiHighlighter) hl.dispose();
+    else cache.__sdShikiHighlighter = hl;
   }
   return cache.__sdShikiHighlighter;
 }

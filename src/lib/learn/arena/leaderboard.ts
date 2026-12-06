@@ -57,7 +57,8 @@ const PAGE = 1000;
 const MAX_ROWS = 50_000;
 const TTL = 60_000;
 
-const g = globalThis as typeof globalThis & { __sdArenaBoard?: { at: number; p: Promise<Board> }; __sdArenaBoardOk?: Board; __sdArenaBoardBuilding?: boolean };
+// Workers: a request must never await a promise another request created (it fails once that request ends): the settled board only.
+const g = globalThis as typeof globalThis & { __sdArenaBoard?: { at: number; v: Board }; __sdArenaBoardOk?: Board; __sdArenaBoardBuilding?: boolean };
 
 type Page<T> = PromiseLike<{ data: T[] | null; error: { message: string } | null }>;
 
@@ -342,28 +343,20 @@ async function buildShared(): Promise<Board> {
 
 export async function getBoard(): Promise<Board> {
   const hit = g.__sdArenaBoard;
-  const fresh = () => {
-    const p = buildShared();
-    const entry = { at: Date.now(), p, ok: undefined as Board | undefined };
-    p.then((b) => {
-      entry.ok = b;
-      g.__sdArenaBoard = entry;
-      g.__sdArenaBoardOk = b;
-    }).catch(() => {
-      if (g.__sdArenaBoard === entry) g.__sdArenaBoard = undefined;
-    });
-    return entry;
+  const fresh = async () => {
+    const v = await buildShared();
+    g.__sdArenaBoard = { at: Date.now(), v };
+    g.__sdArenaBoardOk = v;
+    return v;
   };
-  if (hit && Date.now() - hit.at < TTL) return hit.p;
+  if (hit && Date.now() - hit.at < TTL) return hit.v;
   const stale = g.__sdArenaBoardOk;
   if (stale) {
     if (!g.__sdArenaBoardBuilding) {
       g.__sdArenaBoardBuilding = true;
-      background(fresh().p.finally(() => (g.__sdArenaBoardBuilding = false)));
+      background(fresh().finally(() => (g.__sdArenaBoardBuilding = false)));
     }
     return stale;
   }
-  const entry = fresh();
-  g.__sdArenaBoard = entry;
-  return entry.p;
+  return fresh();
 }
