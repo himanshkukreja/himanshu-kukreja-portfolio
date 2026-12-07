@@ -1,10 +1,11 @@
 import "server-only";
 import { sharedCache } from "@/lib/admin/sharedCache";
 import { parseUA } from "@/lib/analytics/ua";
-import { getCourseIndex, getMcqKey, getStages, lessonTag, lessonTitle, stageAtPct, type CourseIndex, type McqKey } from "./course";
+import { getCourseIndex, getMcqKey, getStageLists, lessonTag, lessonTitle, stageAtPct, type CourseIndex, type McqKey, type StageRef } from "./course";
 import { getDataset, type Dataset, type EventRow, type ProgressRow } from "./dataset";
 import type {
   AdminRange,
+  Features,
   Frequency,
   LearnerRow,
   LearnersKpis,
@@ -247,6 +248,15 @@ export type Model = {
 /** Build every learner's model. Stages for estimated positions are resolved here (cached per lesson). */
 export async function buildModel(tz: string, opts: { fresh?: boolean } = {}): Promise<Model> {
   const [ds, idx] = await Promise.all([getDataset(opts), getCourseIndex()]);
+  return modelOf(ds, idx, tz);
+}
+
+/**
+ * The model of every user in `ds`. Each learner's model depends only on their own rows (plus the course, the admin
+ * list and the MCQ keys), so a data set holding one learner's rows (dataset.ts getUserDataset) gives that learner the
+ * same model as the full one.
+ */
+export async function modelOf(ds: Dataset, idx: CourseIndex, tz: string): Promise<Model> {
   const now = Date.now();
   const days30 = lastDays(30, tz, now);
   const day30Set = new Set(days30);
@@ -470,25 +480,14 @@ export async function buildModel(tz: string, opts: { fresh?: boolean } = {}): Pr
     return { row, acts, dayCounts, events, progress, lessonState, pos };
   });
 
-  // resolve positions (stage estimates need the lesson's stage list)
+  // resolve positions: stage estimates need the lesson's stage list, event/column stages its labels (one batch)
   const needStages = new Set<string>();
   users.forEach((m) => {
-    if (m.pos && !m.pos.stage && !/mcq/i.test(m.pos.key)) needStages.add(m.pos.key);
+    if (m.pos && (m.pos.stage || !/mcq/i.test(m.pos.key))) needStages.add(m.pos.key);
   });
-  const stageLists = new Map<string, Awaited<ReturnType<typeof getStages>>>();
-  await Promise.all(
-    Array.from(needStages).map(async (k) => {
-      const [w, s] = k.split("/");
-      stageLists.set(k, await getStages(w, s));
-    })
-  );
-  // stage labels for event/column stages too
-  const labelFor = async (k: string, stageId: string) => {
-    if (!stageLists.has(k)) {
-      const [w, s] = k.split("/");
-      stageLists.set(k, await getStages(w, s));
-    }
-    const st = stageLists.get(k)!.find((s) => s.id === stageId);
+  const stageLists: Map<string, StageRef[]> = await getStageLists(Array.from(needStages));
+  const labelFor = (k: string, stageId: string) => {
+    const st = (stageLists.get(k) ?? []).find((s) => s.id === stageId);
     return st ? stageText(st) : stageId;
   };
   for (const m of users) {
@@ -499,7 +498,7 @@ export async function buildModel(tz: string, opts: { fresh?: boolean } = {}): Pr
     let stage = m.pos.stage;
     let stageSource = m.pos.stageSource;
     let stageLabel: string | null = null;
-    if (stage) stageLabel = await labelFor(m.pos.key, stage);
+    if (stage) stageLabel = labelFor(m.pos.key, stage);
     else if (ls && ls.status !== "completed" && stageLists.get(m.pos.key)?.length) {
       const est = stageAtPct(stageLists.get(m.pos.key)!, ls.pct);
       if (est) {
@@ -561,10 +560,15 @@ export function sessionsOf(events: EventRow[]): EventRow[][] {
   return Array.from(byId.values());
 }
 
+/** each learner's sessions (start, minutes), worked out once per model: every range's KPIs and summary reuse them */
+const sessionMemo = new WeakMap<UserModel, { start: number; minutes: number }[]>();
 function minutesInRange(m: UserModel, since: number): number {
-  return sessionsOf(m.events)
-    .filter((s) => ms(s[0].created_at) >= since)
-    .reduce((a, s) => a + sessionMinutes(s), 0);
+  let ss = sessionMemo.get(m);
+  if (!ss) {
+    ss = sessionsOf(m.events).map((s) => ({ start: ms(s[0].created_at), minutes: sessionMinutes(s) }));
+    sessionMemo.set(m, ss);
+  }
+  return ss.filter((s) => s.start >= since).reduce((a, s) => a + s.minutes, 0);
 }
 
 // ------------------------------------------------------------------ learners list
@@ -654,9 +658,39 @@ const SORTS: Record<LearnersSort, (r: LearnerRow) => number | string> = {
   notes: (r) => r.notes + r.bookmarks,
 };
 
-async function computeGetLearners(query: LearnersQuery): Promise<LearnersResponse> {
-  const model = await buildModel(query.tz);
-  const all = model.users.map((u) => u.row);
+/**
+ * Everything the Learners list and the Overview's learner card show for one time zone, every range at once: built from
+ * one model, then each request only filters, sorts and pages (a few ms) instead of rebuilding the model per query.
+ */
+export type LearnersBase = {
+  generatedAt: string;
+  tz: string;
+  rows: LearnerRow[];
+  weeks: LearnersResponse["weeks"];
+  features: Features;
+  ranges: Record<AdminRange, { kpis: LearnersKpis; trend: LearnersResponse["trend"]; summary: LearnersSummary }>;
+};
+
+async function computeLearnersBase(tz: string): Promise<LearnersBase> {
+  const model = await buildModel(tz);
+  const prep = summaryPrep(model);
+  const ranges = {} as LearnersBase["ranges"];
+  for (const range of Object.keys(RANGE_MS) as AdminRange[]) {
+    const kpis = kpisOf(model, range);
+    ranges[range] = { kpis, trend: trendOf(model, range), summary: summaryOf(model, prep, range, kpis) };
+  }
+  return {
+    generatedAt: new Date(model.now).toISOString(),
+    tz: model.tz,
+    rows: model.users.map((u) => u.row),
+    weeks: model.idx.weeks.map((w) => ({ key: w.key, code: w.code, title: w.title, total: w.nodes.length })),
+    features: model.ds.features,
+    ranges,
+  };
+}
+
+export function learnersPage(base: LearnersBase, query: LearnersQuery): LearnersResponse {
+  const all = base.rows;
   const segCount = (s: Segment) => all.filter((r) => r.segments.includes(s)).length;
   let rows = all;
   const q = (query.q || "").trim().toLowerCase();
@@ -675,11 +709,11 @@ async function computeGetLearners(query: LearnersQuery): Promise<LearnersRespons
   const pageSize = Math.max(1, Math.min(200, query.pageSize || 50));
   const page = Math.max(1, query.page || 1);
   return {
-    generatedAt: new Date(model.now).toISOString(),
-    tz: model.tz,
+    generatedAt: base.generatedAt,
+    tz: base.tz,
     range: query.range,
-    kpis: kpisOf(model, query.range),
-    trend: trendOf(model, query.range),
+    kpis: base.ranges[query.range].kpis,
+    trend: base.ranges[query.range].trend,
     segments: {
       all: all.length,
       "active-now": segCount("active-now"),
@@ -688,72 +722,32 @@ async function computeGetLearners(query: LearnersQuery): Promise<LearnersRespons
       "never-started": segCount("never-started"),
       power: segCount("power"),
     },
-    weeks: model.idx.weeks.map((w) => ({ key: w.key, code: w.code, title: w.title, total: w.nodes.length })),
+    weeks: base.weeks,
     rows: rows.slice((page - 1) * pageSize, page * pageSize),
     total: rows.length,
     page,
     pageSize,
-    features: model.ds.features,
+    features: base.features,
   };
 }
 
 // ------------------------------------------------------------------ summary (Overview page)
 
-async function computeGetLearnersSummary(range: AdminRange, tz: string): Promise<LearnersSummary> {
-  const model = await buildModel(tz);
-  const { ds, idx, now } = model;
-  const since = now - RANGE_MS[range];
-  const k = kpisOf(model, range);
+type SummaryPrep = {
+  /** ds.events with what the summary reads of each, worked out once for every range */
+  ev: { e: EventRow; t: number; name: string | null; lesson: LessonPath | null; admin: boolean }[];
+  knownVisitors: Set<string>;
+  learnerIds: Set<string>;
+  recent: LearnersSummary["recent"];
+};
+
+function summaryPrep(model: Model): SummaryPrep {
+  const { ds, idx } = model;
   const learnerIds = new Set(model.users.filter((u) => !u.row.isAdmin).map((u) => u.row.id));
   const adminIds = new Set(model.users.filter((u) => u.row.isAdmin).map((u) => u.row.id));
   // visitors that ever signed in are not guests
   const knownVisitors = new Set(ds.events.filter((e) => e.user_id && e.visitor_id).map((e) => e.visitor_id as string));
-
-  const guests = new Set<string>();
-  const readers = new Map<string, Set<string>>();
-  const completions = new Map<string, number>();
-  let stagesDone = 0;
-  let guestCompletions = 0;
-  ds.events.forEach((e) => {
-    const t = ms(e.created_at);
-    if (t < since) return;
-    if (e.user_id && adminIds.has(e.user_id)) return;
-    const name = eventName(e);
-    if (name === "stage_done") stagesDone++;
-    if (name === "lesson_complete" && !e.user_id) guestCompletions++;
-    const l = eventLesson(e);
-    if (!l) return;
-    const who = e.user_id || (e.visitor_id ? `v:${e.visitor_id}` : null);
-    if (!who) return;
-    if (!e.user_id && e.visitor_id && !knownVisitors.has(e.visitor_id)) guests.add(e.visitor_id);
-    const key = `${l.course}|${l.week}/${l.slug}`;
-    const s = readers.get(key) || new Set<string>();
-    s.add(who);
-    readers.set(key, s);
-  });
-  let lessonsCompleted = guestCompletions;
-  ds.progress.forEach((r) => {
-    if (!learnerIds.has(r.user_id)) return;
-    const key = `${r.course_id}|${r.week}/${r.lesson_slug}`;
-    if (ms(r.last_accessed_at) >= since || ms(r.started_at) >= since) {
-      const s = readers.get(key) || new Set<string>();
-      s.add(r.user_id);
-      readers.set(key, s);
-    }
-    if (r.status === "completed" && ms(r.completed_at) >= since) {
-      lessonsCompleted++;
-      bump(completions, key);
-    }
-  });
-
-  const topLessons = Array.from(readers.entries())
-    .map(([key, set]) => {
-      const [course, wl] = key.split("|");
-      const [week, lesson] = wl.split("/");
-      return { course, week, lesson, title: lessonTitle(idx, week, lesson), readers: set.size, completions: completions.get(key) || 0 };
-    })
-    .sort((a, b) => b.readers - a.readers || b.completions - a.completions)
-    .slice(0, 8);
+  const ev = ds.events.map((e) => ({ e, t: ms(e.created_at), name: eventName(e), lesson: eventLesson(e), admin: !!e.user_id && adminIds.has(e.user_id) }));
 
   // recent lesson activity of signed-in learners
   type Item = { userId: string; lesson: string; week: string; stage: string | null; at: number };
@@ -778,6 +772,57 @@ async function computeGetLearnersSummary(range: AdminRange, tz: string): Promise
     const stage = it.stage || (u.row.position && u.row.position.week === it.week && u.row.position.lesson === it.lesson ? u.row.position.stageLabel : null);
     recent.push({ userId: it.userId, name: u.row.name, email: u.row.email, lesson: it.lesson, title: lessonTitle(idx, it.week, it.lesson), stage, at: new Date(it.at).toISOString() });
   }
+  return { ev, knownVisitors, learnerIds, recent };
+}
+
+function summaryOf(model: Model, prep: SummaryPrep, range: AdminRange, k: LearnersKpis): LearnersSummary {
+  const { ds, idx, now } = model;
+  const since = now - RANGE_MS[range];
+  const { knownVisitors, learnerIds } = prep;
+
+  const guests = new Set<string>();
+  const readers = new Map<string, Set<string>>();
+  const completions = new Map<string, number>();
+  let stagesDone = 0;
+  let guestCompletions = 0;
+  for (const x of prep.ev) {
+    if (x.t < since || x.admin) continue;
+    const e = x.e;
+    if (x.name === "stage_done") stagesDone++;
+    if (x.name === "lesson_complete" && !e.user_id) guestCompletions++;
+    const l = x.lesson;
+    if (!l) continue;
+    const who = e.user_id || (e.visitor_id ? `v:${e.visitor_id}` : null);
+    if (!who) continue;
+    if (!e.user_id && e.visitor_id && !knownVisitors.has(e.visitor_id)) guests.add(e.visitor_id);
+    const key = `${l.course}|${l.week}/${l.slug}`;
+    const s = readers.get(key) || new Set<string>();
+    s.add(who);
+    readers.set(key, s);
+  }
+  let lessonsCompleted = guestCompletions;
+  ds.progress.forEach((r) => {
+    if (!learnerIds.has(r.user_id)) return;
+    const key = `${r.course_id}|${r.week}/${r.lesson_slug}`;
+    if (ms(r.last_accessed_at) >= since || ms(r.started_at) >= since) {
+      const s = readers.get(key) || new Set<string>();
+      s.add(r.user_id);
+      readers.set(key, s);
+    }
+    if (r.status === "completed" && ms(r.completed_at) >= since) {
+      lessonsCompleted++;
+      bump(completions, key);
+    }
+  });
+
+  const topLessons = Array.from(readers.entries())
+    .map(([key, set]) => {
+      const [course, wl] = key.split("|");
+      const [week, lesson] = wl.split("/");
+      return { course, week, lesson, title: lessonTitle(idx, week, lesson), readers: set.size, completions: completions.get(key) || 0 };
+    })
+    .sort((a, b) => b.readers - a.readers || b.completions - a.completions)
+    .slice(0, 8);
 
   const minutes = model.users
     .filter((u) => !u.row.isAdmin && u.acts.some((t) => t >= since))
@@ -792,15 +837,21 @@ async function computeGetLearnersSummary(range: AdminRange, tz: string): Promise
     stagesDone,
     avgMinutesPerLearner: k.activeInRange ? Math.round((minutes / k.activeInRange) * 10) / 10 : 0,
     topLessons,
-    recent,
+    recent: prep.recent,
   };
 }
 
 /**
- * Responses sit in the shared data cache (every instance; refreshed in the background): the learner model is built
- * from every progress row and event, 3–6 s cold. A reset (POST /api/admin/learners/:id/reset) revalidates the tag.
+ * The base sits in the shared cache (KV on Cloudflare; refreshed in the background): the learner model is built from
+ * every progress row and event. A reset (POST /api/admin/learners/:id/reset) invalidates the tag.
  */
 export const LEARNERS_DATA_TAG = "admin-learners-data";
-export const getLearners = sharedCache("learners_list", computeGetLearners, { revalidate: 60, maxAge: 1800, tags: [LEARNERS_DATA_TAG] });
+export const getLearnersBase = sharedCache("learners_base", computeLearnersBase, { revalidate: 60, maxAge: 1800, tags: [LEARNERS_DATA_TAG] });
 
-export const getLearnersSummary = sharedCache("learners_summary", computeGetLearnersSummary, { revalidate: 120, maxAge: 1800, tags: [LEARNERS_DATA_TAG] });
+export async function getLearners(query: LearnersQuery): Promise<LearnersResponse> {
+  return learnersPage(await getLearnersBase(query.tz), query);
+}
+
+export async function getLearnersSummary(range: AdminRange, tz: string): Promise<LearnersSummary> {
+  return (await getLearnersBase(tz)).ranges[range].summary;
+}

@@ -1,6 +1,5 @@
 import "server-only";
-import { revalidateTag } from "next/cache";
-import { sharedCache } from "@/lib/admin/sharedCache";
+import { invalidateShared, sharedCache } from "@/lib/admin/sharedCache";
 /**
  * The content-gap radar's report: read every source, group the asks into topics (cluster.ts), find each
  * topic's closest course material and decide gap / thin / covered. Admin-only (GET /api/admin/gaps), so it
@@ -55,9 +54,9 @@ const sharedGaps = sharedCache("gaps_report", (days: number, origin: string, sam
  * The report for a window: shared across instances (data cache, refreshed in the background) on top of the 5-minute
  * memo per instance. `fresh` rebuilds now and marks the cached windows stale.
  */
-export function gapReport(opts: { days: number; origin: string; fresh?: boolean }): Promise<GapReport> {
+export async function gapReport(opts: { days: number; origin: string; fresh?: boolean }): Promise<GapReport> {
   if (opts.fresh) {
-    revalidateTag("admin:gaps_report");
+    await invalidateShared("admin:gaps_report");
     return memoReport(opts);
   }
   return sharedGaps(opts.days, opts.origin, gapFixtures());

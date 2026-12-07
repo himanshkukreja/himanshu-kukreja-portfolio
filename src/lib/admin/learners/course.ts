@@ -5,6 +5,8 @@ import { parseMCQMarkdown } from "@/lib/mcq-parser";
 import { getLessonStages } from "@/lib/learn/actions";
 import type { CourseLesson, CourseMap } from "@/lib/learn/types";
 import { background } from "@/lib/platform";
+import { contentManifest } from "@/lib/content-r2";
+import { adminKv, kvGetJson, kvPutJson } from "@/lib/admin/kv";
 
 /**
  * Course structure for admin analytics: every lesson in reading order with titles, plus MCQ answer
@@ -191,6 +193,58 @@ export async function getStages(week: string, slug: string): Promise<StageRef[]>
   } catch {
     return [];
   }
+}
+
+/**
+ * Stage lists of many lessons at once (learner positions). Rendering a lesson to get its stages is the costliest step
+ * of a learner report (the full markdown + code highlighting pipeline, ~0.1–1 s of CPU per lesson on Workers), and the
+ * per-isolate cache behind getStages rarely hits on Cloudflare. A lesson's stages change only with its content, so
+ * on Cloudflare the lists are kept in KV per content commit (R2 manifest sha) and deployment: each lesson is rendered
+ * once per release, not once per cold isolate. Empty lists (MCQ files, failed reads) are never stored.
+ */
+const STAGES_TTL_S = 30 * 86_400;
+let stageSlot: { key: string; lists: Record<string, StageRef[]> } | null = null;
+
+const deploymentId = () =>
+  (globalThis as unknown as Record<symbol, { env?: { CF_VERSION_METADATA?: { id?: string } } } | undefined>)[Symbol.for("__cloudflare-context__")]?.env?.CF_VERSION_METADATA?.id ?? "";
+
+export async function getStageLists(keys: string[]): Promise<Map<string, StageRef[]>> {
+  const out = new Map<string, StageRef[]>();
+  const want = Array.from(new Set(keys));
+  const render = (k: string) => {
+    const [w, s] = k.split("/");
+    return getStages(w, s);
+  };
+  const sha = adminKv() && want.length ? await contentManifest("sdm").then((m) => m?.sha ?? null, () => null) : null;
+  if (!sha) {
+    await Promise.all(want.map(async (k) => out.set(k, await render(k))));
+    return out;
+  }
+  const kvKey = `admin:stages:v1:${sha}:${deploymentId()}`;
+  if (!stageSlot || stageSlot.key !== kvKey) {
+    const stored = await kvGetJson<Record<string, StageRef[]>>(kvKey).catch(() => null);
+    stageSlot = { key: kvKey, lists: stored?.value && typeof stored.value === "object" ? stored.value : {} };
+  }
+  const known = stageSlot.lists;
+  const added: Record<string, StageRef[]> = {};
+  await Promise.all(
+    want.map(async (k) => {
+      if (Array.isArray(known[k])) return out.set(k, known[k]);
+      const list = await render(k);
+      if (list.length) added[k] = list;
+      out.set(k, list);
+    })
+  );
+  if (Object.keys(added).length) {
+    stageSlot = { key: kvKey, lists: { ...stageSlot.lists, ...added } };
+    // merged with what other isolates stored meanwhile
+    background(
+      kvGetJson<Record<string, StageRef[]>>(kvKey)
+        .catch(() => null)
+        .then((cur) => kvPutJson(kvKey, { ...(cur?.value ?? {}), ...added }, STAGES_TTL_S))
+    );
+  }
+  return out;
 }
 
 /** Which stage a scroll/progress % most likely sits in (stages weighted by reading minutes). */

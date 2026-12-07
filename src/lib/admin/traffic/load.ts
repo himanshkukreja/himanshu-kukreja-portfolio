@@ -4,13 +4,11 @@
  * recent rows per window) and caches the normalised dataset for 60 s so every card of one page load
  * shares a single scan.
  */
-import { supabase } from "@/lib/supabase";
 import { dropInternal } from "@/lib/analytics/excludeServer";
 import { allEvents } from "@/lib/admin/eventStore";
 import { normalise, type Ev, type RawRow } from "./model";
 import { prepare, type Dataset } from "./report";
 
-const PAGE = 1000;
 export const CAP = 200_000;
 const TTL = 60_000;
 
@@ -29,38 +27,6 @@ async function loadRaw(from: number, to: number): Promise<Loaded> {
   return { rows, total, capped: skip > 0 };
 }
 
-/**
- * Distinct visitor ids matching `filter`, without paging through every row of a heavy visitor:
- * each round excludes the ids already found.
- */
-async function distinctVisitors(apply: (q: ReturnType<typeof base>) => ReturnType<typeof base>, ids?: string[]): Promise<Set<string>> {
-  const found = new Set<string>();
-  const run = async (subset?: string[]) => {
-    for (let round = 0; round < 50; round++) {
-      let q = apply(base());
-      if (subset) {
-        const remaining = subset.filter((v) => !found.has(v));
-        if (!remaining.length) return;
-        q = q.in("visitor_id", remaining);
-      } else if (found.size) {
-        q = q.not("visitor_id", "in", `(${[...found].map((v) => `"${v.replace(/"/g, "")}"`).join(",")})`);
-      }
-      const { data, error } = await q.limit(PAGE);
-      if (error) throw new Error(error.message);
-      const before = found.size;
-      for (const r of (data ?? []) as { visitor_id: string }[]) found.add(r.visitor_id);
-      if ((data?.length ?? 0) < PAGE || found.size === before) return;
-    }
-  };
-  if (ids) {
-    const chunks: string[][] = [];
-    for (let i = 0; i < ids.length; i += 120) chunks.push(ids.slice(i, i + 120));
-    for (let i = 0; i < chunks.length; i += 4) await Promise.all(chunks.slice(i, i + 4).map((c) => run(c)));
-  } else await run();
-  return found;
-}
-const base = () => supabase.from("analytics_events").select("visitor_id");
-
 // Workers: a request must never await a promise another request created (it fails once that request ends), so only
 // settled values are shared across requests; concurrent misses each compute.
 const cache = new Map<string, { at: number; v: unknown }>();
@@ -74,17 +40,35 @@ async function cached<T>(key: string, ttl: number, fn: () => Promise<T>): Promis
   return v;
 }
 
-/** Visitor ids that ever carried this (admin) user id — "exclude my visits". */
+/**
+ * Visitor ids that ever carried this (admin) user id — "exclude my visits". From the shared copy of the table
+ * (eventStore.ts), which the report has loaded anyway: paging Supabase for it cost a round trip per 1000 rows.
+ */
 export function meVisitors(userId: string): Promise<Set<string>> {
-  return cached(`me:${userId}`, 5 * 60_000, () => distinctVisitors((q) => q.eq("user_id", userId)));
+  return cached(`me:${userId}`, 5 * 60_000, async () => {
+    const found = new Set<string>();
+    for (const r of await allEvents()) if (r.user_id === userId) found.add(r.visitor_id as string);
+    return found;
+  });
 }
 
-/** Which of `ids` were seen before `before` (→ returning, not new). */
-export function priorVisitors(ids: string[], before: number): Promise<Set<string>> {
-  if (!ids.length) return Promise.resolve(new Set());
-  const iso = new Date(before).toISOString();
-  return distinctVisitors((q) => q.lt("created_at", iso), ids);
+/**
+ * Which of `ids` were seen before `before` (→ returning, not new). From the shared copy too: every row older than the
+ * window is in it, and the Supabase version asked in chunks of 120 ids, 4 at a time (tens of round trips for a month).
+ */
+export async function priorVisitors(ids: string[], before: number): Promise<Set<string>> {
+  if (!ids.length) return new Set();
+  const want = new Set(ids);
+  const found = new Set<string>();
+  // oldest first: stop at the window start
+  for (const r of await allEvents()) {
+    if (Date.parse(r.created_at) >= before) break;
+    const v = r.visitor_id as string | null;
+    if (v && want.has(v)) found.add(v);
+  }
+  return found;
 }
+
 
 export type DatasetInfo = Dataset & { total: number; capped: boolean; from: number; to: number };
 

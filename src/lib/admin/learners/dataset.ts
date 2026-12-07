@@ -227,6 +227,124 @@ async function load(): Promise<Dataset> {
   };
 }
 
+/* ───────────────────────────── one learner ───────────────────────────── */
+
+/** analytics_events columns a learner's rows carry (eventStore.ts COLS minus ip_address) */
+const EVENT_COLS =
+  "id,event_type,page_path,page_title,visitor_id,session_id,referrer,referrer_domain,utm_source,utm_medium,utm_campaign,user_agent,device_type,browser,os,screen_width,screen_height,country,city,created_at,duration,metadata,user_id";
+
+/** Every row of a query in id order (or `order`), paged by 1000 one after another (one learner: usually one page). */
+async function readUser<T>(table: string, columns: string, userCol: string, userId: string, opts: { optional?: boolean; order?: [string, string?]; extra?: (q: Builder) => Builder } = {}): Promise<T[]> {
+  const out: T[] = [];
+  for (let from = 0; ; from += PAGE) {
+    let q: Builder = supabase.from(table).select(columns).eq(userCol, userId);
+    if (opts.extra) q = opts.extra(q);
+    const [a, b] = opts.order ?? ["id"];
+    q = q.order(a, { ascending: true });
+    if (b) q = q.order(b, { ascending: true });
+    const { data, error } = await q.range(from, from + PAGE - 1);
+    if (error) {
+      if (opts.optional && isMissing(error)) return [];
+      throw new Error(`${table}: ${error.message}`);
+    }
+    out.push(...((data || []) as T[]));
+    if ((data?.length ?? 0) < PAGE) return out;
+  }
+}
+
+async function exists(q: Builder): Promise<boolean> {
+  const { data, error } = await q.limit(1);
+  if (error) throw new Error(error.message);
+  return (data?.length ?? 0) > 0;
+}
+
+/**
+ * Features as load() works them out over the whole tables, without reading them: a column probe on each table's first
+ * row (the row load() samples), and the event flags from one signed-in row each (signed-in rows always pass the bot
+ * filter). Only when no signed-in row qualifies does the flag need the anonymous rows: then the shared copy decides.
+ */
+async function userFeatures(): Promise<Features> {
+  const notAdmin = (q: Builder) => q.not("user_id", "is", null).or("page_path.is.null,page_path.not.like./admin*");
+  const [p0, prof0, reviewCards, trialAttempts, learnSigned, leaveSigned] = await Promise.all([
+    supabase.from("learning_progress").select("*").order("id").limit(1),
+    supabase.from("user_profiles").select("*").order("id").limit(1),
+    supabase.from("review_cards").select("id").limit(1).then((r) => !r.error),
+    supabase.from("trial_attempts").select("id").limit(1).then((r) => !r.error),
+    exists(notAdmin(supabase.from("analytics_events").select("id").eq("event_type", "event").in("metadata->>name", ["lesson_open", "stage_reach", "stage_done", "lesson_complete"]))),
+    exists(notAdmin(supabase.from("analytics_events").select("id").eq("event_type", "page_leave"))),
+  ]);
+  if (p0.error) throw new Error(`learning_progress: ${p0.error.message}`);
+  if (prof0.error) throw new Error(`user_profiles: ${prof0.error.message}`);
+  const sampleProgress = p0.data?.[0] as ProgressRow | undefined;
+  const sampleProfile = prof0.data?.[0] as ProfileRow | undefined;
+  const full = learnSigned && leaveSigned ? null : (await getDataset()).features;
+  return {
+    stageColumns: !!sampleProgress && "completed_stages" in sampleProgress,
+    gameColumns: !!sampleProfile && "xp" in sampleProfile,
+    trialAttempts,
+    reviewCards,
+    learnEvents: learnSigned || !!full?.learnEvents,
+    pageLeave: leaveSigned || !!full?.pageLeave,
+  };
+}
+
+/**
+ * One learner's rows in the shape of the full Dataset (users = just them), read with a handful of indexed queries
+ * instead of every table and the whole event history: a learner's page no longer waits for the full learner model.
+ * Row order matches load() (id order; events by time then id), so the learner's model comes out the same. null =
+ * no such auth user.
+ */
+export async function getUserDataset(userId: string): Promise<Dataset | null> {
+  const [authRes, adminList, profiles, progress, streaks, assessments, answers, notes, bookmarks, comments, events, trials, features] = await Promise.all([
+    supabase.auth.admin.getUserById(userId),
+    adminEmails(),
+    readUser<ProfileRow>("user_profiles", "*", "id", userId),
+    readUser<ProgressRow>("learning_progress", "*", "user_id", userId),
+    readUser<Dataset["streaks"][number]>("learning_streaks", "id,user_id,activity_date,lessons_completed,time_spent", "user_id", userId),
+    readAll<Dataset["assessments"][number]>("mcq_assessments", "id,course_id,week,lesson_slug,title,total_questions"),
+    readUser<Dataset["answers"][number]>("mcq_user_answers", "id,user_id,assessment_id,question_number,selected_option,created_at,updated_at", "user_id", userId),
+    readUser<Dataset["notes"][number]>("content_notes", "id,user_id,course_id,week,lesson_slug,created_at", "user_id", userId),
+    readUser<Dataset["bookmarks"][number]>("bookmarks", "id,user_id,course_id,week,lesson_slug,created_at", "user_id", userId),
+    readUser<Dataset["comments"][number]>("lesson_comments", "id,user_id,course_id,week,lesson_slug,created_at", "user_id", userId),
+    // the learner's own rows: signed-in rows skip the bot filter; /admin pages are left out as in load()
+    readUser<EventRow>("analytics_events", EVENT_COLS, "user_id", userId, { order: ["created_at", "id"], extra: (q) => q.or("page_path.is.null,page_path.not.like./admin*") }),
+    readUser<Dataset["trials"][number]>("trial_attempts", "id,user_id,week,part,score,total,passed,finished_at,started_at", "user_id", userId, { optional: true }),
+    userFeatures(),
+  ]);
+  const u = authRes.data?.user;
+  if (authRes.error || !u) {
+    if (authRes.error && !/not.?found|404/i.test(`${authRes.error.message} ${(authRes.error as { status?: number }).status ?? ""}`)) throw new Error(`auth user: ${authRes.error.message}`);
+    return null;
+  }
+  const meta = (u.user_metadata || {}) as Record<string, unknown>;
+  return {
+    loadedAt: Date.now(),
+    users: [
+      {
+        id: u.id,
+        email: u.email || "",
+        name: (meta.full_name as string) || (meta.name as string) || null,
+        avatar: (meta.avatar_url as string) || (meta.picture as string) || null,
+        provider: (u.app_metadata?.provider as string) || null,
+        createdAt: u.created_at || null,
+        lastSignInAt: u.last_sign_in_at || null,
+      },
+    ],
+    profiles: new Map(profiles.map((p) => [p.id, p])),
+    progress: progress.filter((p) => p.user_id && p.week && p.lesson_slug),
+    streaks,
+    assessments,
+    answers,
+    notes,
+    bookmarks,
+    comments,
+    events,
+    trials,
+    admins: new Set(adminList),
+    features,
+  };
+}
+
 const TTL = 30_000;
 // Workers: a request must never await a promise another request created (it fails once that request ends), so only
 // settled values are shared across requests; concurrent misses each compute.

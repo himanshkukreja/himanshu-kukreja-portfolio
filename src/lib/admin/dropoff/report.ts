@@ -1,6 +1,5 @@
 import "server-only";
-import { revalidateTag } from "next/cache";
-import { sharedCache } from "@/lib/admin/sharedCache";
+import { invalidateShared, sharedCache } from "@/lib/admin/sharedCache";
 /**
  * Section drop-off report for /admin/course/dropoff (see ./aggregate.ts for what is counted). Admin-only and on
  * demand: GET /api/admin/course/dropoff reads the four lesson events of the window once, drops the owner's test
@@ -202,7 +201,7 @@ const sharedDropoff = sharedCache("course_dropoff", (days: number, lessonKey: st
  */
 export async function dropoffReport(opts: { days: number; lessonKey?: string | null; fresh?: boolean }): Promise<DropoffResponse> {
   if (opts.fresh) {
-    revalidateTag("admin:course_dropoff");
+    await invalidateShared("admin:course_dropoff");
     return computeDropoff(opts);
   }
   return sharedDropoff(opts.days, opts.lessonKey ?? null);

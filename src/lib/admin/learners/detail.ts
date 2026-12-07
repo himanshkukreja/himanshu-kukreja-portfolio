@@ -2,8 +2,9 @@ import "server-only";
 import { sharedCache } from "@/lib/admin/sharedCache";
 import { supabase } from "@/lib/supabase";
 import { parseUA } from "@/lib/analytics/ua";
-import { lessonTitle, lessonTag } from "./course";
-import { buildModel, cappedTime, dayKey, eventLesson, eventName, LEARNERS_DATA_TAG, lastDays, sessionMinutes, sessionsOf, type Model, type UserModel } from "./compute";
+import { getCourseIndex, lessonTitle, lessonTag } from "./course";
+import { getUserDataset } from "./dataset";
+import { cappedTime, modelOf, dayKey, eventLesson, eventName, LEARNERS_DATA_TAG, lastDays, sessionMinutes, sessionsOf, type Model, type UserModel } from "./compute";
 import type { LearnerDetail, MapCell, McqResult, TimelineItem } from "./types";
 import { listLectures } from "@/lib/learn/lecture/load";
 
@@ -109,10 +110,13 @@ async function lectureWatch(events: UserModel["events"]): Promise<{ lectures: Le
 }
 
 async function computeGetLearnerDetail(userId: string, tz: string): Promise<LearnerDetail | null> {
-  const model = await buildModel(tz);
+  // this learner's rows only (their model is the same as in the full one, see modelOf)
+  const [ds, idx] = await Promise.all([getUserDataset(userId), getCourseIndex()]);
+  if (!ds) return null;
+  const model = await modelOf(ds, idx, tz);
   const u = model.byId.get(userId);
   if (!u) return null;
-  const { idx, now, ds } = model;
+  const { now } = model;
 
   // lesson visits from events
   const visits = new Map<string, number>();
