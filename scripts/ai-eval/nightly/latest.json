@@ -1,16 +1,19 @@
 {
-  "at": "2026-12-06T02:42:30.034Z",
-  "sha": "31e6b43308a9adc8ceb10a81e60eacb8bb55c30e",
+  "at": "2026-12-07T02:52:03.160Z",
+  "sha": "3632bc43ea6d7cb305e6c4d6685accf1be460adb",
   "cap": 1.5,
-  "spend": 0.38895824,
+  "spend": 0.40222789500000006,
   "rates": {
     "citations": 1,
-    "chat": 0.8,
-    "dsa": 0.8181818181818182,
+    "chat": 0.5,
+    "dsa": 0.5454545454545454,
     "lld-mock": 1,
     "brief": 0.9130434782608695
   },
   "capped": [],
   "failed": [],
-  "drops": []
+  "drops": [
+    "chat",
+    "dsa"
+  ]
 }
