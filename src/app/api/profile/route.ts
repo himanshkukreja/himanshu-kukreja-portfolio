@@ -45,11 +45,14 @@ export async function GET(request: NextRequest) {
 
     // Only the caller's own profile: user_profiles is readable by everyone (comment author names),
     // so without this check any token (even the public anon key) could read any profile row.
-    const { data: auth } = await supabaseWithAuth.auth.getUser(token);
-    if (!auth?.user) {
+    // Read-only, so the token is verified locally (getClaims: signature + expiry, no Auth round trip); the RLS-scoped
+    // query below still runs as this token.
+    const { data: claimsData, error: claimsError } = await supabaseWithAuth.auth.getClaims(token).catch((e: Error) => ({ data: null, error: e }));
+    const claims = claimsData?.claims as { sub?: string; role?: string } | undefined;
+    if (claimsError || !claims?.sub || claims.role !== 'authenticated') {
       return NextResponse.json({ error: 'Unauthorized', code: 'NO_SESSION' }, { status: 401 });
     }
-    if (auth.user.id !== userId) {
+    if (claims.sub !== userId) {
       return NextResponse.json({ error: 'Forbidden' }, { status: 403 });
     }
 

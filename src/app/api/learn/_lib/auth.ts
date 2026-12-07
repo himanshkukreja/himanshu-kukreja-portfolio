@@ -8,11 +8,28 @@ import { supabase } from "@/lib/supabase";
  */
 export type Learner = { id: string; email: string | null };
 
-export async function getLearner(request: Request): Promise<Learner | null> {
+const READS = new Set(["GET", "HEAD", "OPTIONS"]);
+
+/**
+ * Who sent this request.
+ *
+ * Reads (GET/HEAD/OPTIONS) verify the access token locally: Supabase `getClaims()` checks the signature against the
+ * project's published signing key (JWKS, cached inside supabase-js) and the expiry with no Auth round trip (the Auth
+ * server is in Singapore, ~300 ms); a token signed with the legacy shared secret falls back to `getUser()` inside
+ * getClaims. Writes (POST/PUT/PATCH/DELETE) always ask Supabase Auth (`getUser`), so a signed-out or deleted
+ * session can't change anything. Pass `{ strict: true }` to force the Auth check on a read that must honour revocation.
+ */
+export async function getLearner(request: Request, opts?: { strict?: boolean }): Promise<Learner | null> {
   const header = request.headers.get("authorization") || "";
   const token = header.startsWith("Bearer ") ? header.slice(7).trim() : "";
   if (!token) return null;
   try {
+    if (!opts?.strict && READS.has((request.method || "GET").toUpperCase())) {
+      const { data, error } = await supabase.auth.getClaims(token);
+      const c = data?.claims as { sub?: string; email?: string; role?: string } | undefined;
+      if (error || !c?.sub || c.role !== "authenticated") return null;
+      return { id: c.sub, email: c.email ?? null };
+    }
     const { data, error } = await supabase.auth.getUser(token);
     if (error || !data?.user) return null;
     return { id: data.user.id, email: data.user.email ?? null };
