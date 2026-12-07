@@ -33,7 +33,9 @@
   "kv_namespaces": [{ "binding": "PAGES", "id": "d95b112bef4a4dc697ecc1638de83b04" }],
   // NEXT_CACHE_DO_QUEUE_REVALIDATION_TIMEOUT_MS: the background re-render after a release gives up at 10 s by default; an
   // LLD case study takes ~9 s cold, so its rebuilds kept failing and the old page stayed (Design Patterns release, Nov 2026)
-  "vars": { "APP_ENV": "production", "SDM_SNAPSHOT": "off", "NEXT_CACHE_DO_QUEUE_REVALIDATION_TIMEOUT_MS": "30000", "DSA_PLAYGROUND_FILES": "on", "JUDGE_URL": "https://judge-lite.systemdesignmastery.dev", "JUDGE_KEY_ID": "prod" },
+  // DB_BACKUP + SUPABASE_URL: the nightly database backup (cloudflare/db-backup.ts) into the DB_BACKUPS bucket; production
+  // only (staging shares this database, so it has neither the switch nor the bucket)
+  "vars": { "APP_ENV": "production", "SDM_SNAPSHOT": "off", "NEXT_CACHE_DO_QUEUE_REVALIDATION_TIMEOUT_MS": "30000", "DSA_PLAYGROUND_FILES": "on", "JUDGE_URL": "https://judge-lite.systemdesignmastery.dev", "JUDGE_KEY_ID": "prod", "DB_BACKUP": "on", "SUPABASE_URL": "https://jnvxizdhpecnydnvhell.supabase.co" },
   // SEARCH: the smart-search engine's own Worker (wrangler.search.jsonc; too big for this one's memory)
   "services": [
     { "binding": "WORKER_SELF_REFERENCE", "service": "sdm-course" },
@@ -43,7 +45,9 @@
   "version_metadata": { "binding": "CF_VERSION_METADATA" },
   "r2_buckets": [
     { "binding": "NEXT_INC_CACHE_R2_BUCKET", "bucket_name": "sdm-course-cache-apac" },
-    { "binding": "SDM_CONTENT", "bucket_name": "sdm-content" }
+    { "binding": "SDM_CONTENT", "bucket_name": "sdm-content" },
+    // nightly database backups: backups/YYYY-MM-DD/ (a lifecycle rule on the bucket deletes them after 30 days)
+    { "binding": "DB_BACKUPS", "bucket_name": "sdm-db-backups" }
   ],
   "durable_objects": {
     "bindings": [
@@ -52,6 +56,7 @@
     ]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DOQueueHandler", "DOShardedTagCache"] }],
+  // hourly: scheduled publishing; at 21-23 UTC also the database backup (once a day, retried while it fails)
   "triggers": { "crons": ["7 * * * *"] },
   "env": {
     "staging": {
