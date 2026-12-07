@@ -53,7 +53,8 @@ const main = (p: Params) => getDataset(p.win.prevStart, p.win.end, p.meUser);
 
 export async function liveReport(p: Pick<Params, "filters" | "meUser" | "now">) {
   const from = startOf(p.now - 24 * 3_600_000, "hour", "UTC");
-  const ds = await getDataset(from, p.now, p.meUser, 10_000);
+  // new vs returning (prior) matters only with a visitor filter
+  const ds = await getDataset(from, p.now, p.meUser, 10_000, { prior: !!p.filters.visitor });
   return live(ds, p.filters, p.now);
 }
 

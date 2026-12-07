@@ -23,7 +23,7 @@ import { background } from "@/lib/platform";
  */
 
 /** Every column the Learners dataset (EVENT_COLS) and the Traffic report (COLUMNS) read. */
-const COLS =
+export const EVENT_COLUMNS =
   "id,event_type,page_path,page_title,visitor_id,session_id,referrer,referrer_domain,utm_source,utm_medium,utm_campaign,user_agent,device_type,browser,os,screen_width,screen_height,country,city,ip_address,created_at,duration,metadata,user_id";
 
 export type StoredEvent = Record<string, unknown> & { id: string; created_at: string };
@@ -82,7 +82,7 @@ async function readFull(): Promise<StoredEvent[]> {
       offsets.slice(i, i + PARALLEL).map(async (o, j) => {
         const { data, error } = await supabase
           .from("analytics_events")
-          .select(COLS)
+          .select(EVENT_COLUMNS)
           .order("created_at", { ascending: true })
           .order("id", { ascending: true })
           .range(o, o + PAGE - 1);
@@ -108,7 +108,7 @@ async function readSince(iso: string): Promise<StoredEvent[]> {
   for (let o = 0; ; o += PAGE) {
     const { data, error } = await supabase
       .from("analytics_events")
-      .select(COLS)
+      .select(EVENT_COLUMNS)
       .gte("created_at", iso)
       .order("created_at", { ascending: true })
       .order("id", { ascending: true })
@@ -160,6 +160,13 @@ export async function allEvents(): Promise<StoredEvent[]> {
   if (mem && Date.now() - mem.synced < SYNC_MS && Date.now() - mem.full < FULL_MS) return mem.rows;
   return (await refresh()).rows;
 }
+
+/**
+ * Whether this isolate already holds the copy (no load needed; allEvents() then costs at most one small incremental
+ * read). Callers that need only a short recent window read that window from Supabase when it doesn't, rather than
+ * pulling the whole copy from KV (gunzip + JSON.parse of the full table, ~0.1–0.4 s of CPU) for a few hundred rows.
+ */
+export const eventsHeld = (): boolean => !!mem && Date.now() - mem.full < FULL_MS;
 
 /** Drop every copy (after rows were deleted, e.g. a learner reset); the next read loads the table again. */
 export function invalidateEventStore(): void {

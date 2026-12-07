@@ -199,6 +199,21 @@ function sharedJson<T>(client: AdminClient, url: string, signal: AbortSignal): P
  * change abort the request in flight. `followUpMs(data)` → ms: ask again sooner than the poll (e.g. the server
  * answered from a cache it's refreshing in the background), at most four times in a row.
  */
+/**
+ * The last answer per URL (per client), so a page opened again, or a filter switched back, shows what it showed before
+ * at once while the request for fresh data runs (the server answers most admin reads from its cache within ms, but a
+ * blank card in between is what the owner sees). Bounded; the newest LAST_MAX URLs are kept.
+ */
+const LAST_MAX = 80;
+const lastData = new WeakMap<AdminClient, Map<string, unknown>>();
+function rememberLast(client: AdminClient, url: string, data: unknown) {
+  let m = lastData.get(client);
+  if (!m) lastData.set(client, (m = new Map()));
+  m.delete(url);
+  m.set(url, data);
+  if (m.size > LAST_MAX) m.delete(m.keys().next().value as string);
+}
+
 export function useAdminData<T>(url: string | null, opts: { refreshMs?: number; followUpMs?: (data: T) => number | null } = {}) {
   const client = useAdminClient();
   const [nonce, setNonce] = useState(0);
@@ -217,7 +232,9 @@ export function useAdminData<T>(url: string | null, opts: { refreshMs?: number; 
     const ctrl = new AbortController();
     sharedJson<T>(client, url, ctrl.signal)
       .then((data) => {
-        if (!ctrl.signal.aborted) setState({ key, data, fails: 0 });
+        if (ctrl.signal.aborted) return;
+        rememberLast(client, url, data);
+        setState({ key, data, fails: 0 });
       })
       .catch((e: AdminError) => {
         if (ctrl.signal.aborted) return;
@@ -259,11 +276,21 @@ export function useAdminData<T>(url: string | null, opts: { refreshMs?: number; 
   }, [url, settled, refreshMs, fails, latest]);
 
   const refresh = useCallback(() => setNonce((n) => n + 1), []);
-  const mutate = useCallback((fn: (d: T | undefined) => T | undefined) => setState((s) => ({ ...s, data: fn(s.data) })), []);
-  // Keep data from the same URL while a refresh is in flight; drop it when the URL changes.
+  const mutate = useCallback(
+    (fn: (d: T | undefined) => T | undefined) =>
+      setState((s) => {
+        const data = fn(s.data);
+        const u = s.key.slice(0, s.key.lastIndexOf("#"));
+        if (u) rememberLast(client, u, data);
+        return { ...s, data };
+      }),
+    [client]
+  );
+  // Keep data from the same URL while a refresh is in flight; on a URL change show that URL's last answer (if any)
+  // until the new one arrives.
   const sameUrl = state.key.slice(0, state.key.lastIndexOf("#")) === url;
   return {
-    data: sameUrl ? state.data : undefined,
+    data: sameUrl ? state.data : url ? (lastData.get(client)?.get(url) as T | undefined) : undefined,
     error: settled ? state.error : undefined,
     loading: !!url && !settled,
     refresh,
