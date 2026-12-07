@@ -197,15 +197,21 @@ function mapRecording(r: ApiRecording, extra: { pages: string[]; pageviews: numb
   };
 }
 
+/** sessionExtras' arguments for a page of recordings: their ids and the scan start (the oldest one's start - 1 h, at most 90 days back) */
+function extrasArgs(page: ApiRecording[]): { ids: string[]; from: string } {
+  const starts = page.map((r) => Date.parse(r.start_time || "")).filter(Number.isFinite);
+  const since = starts.length ? Math.min(...starts) : null;
+  return { ids: page.map((r) => r.id), from: new Date(Math.max(since != null ? since - 3600_000 : 0, Date.now() - 90 * 86400_000)).toISOString() };
+}
+
 /**
- * Per-session pages + frustration signals for a set of session ids (one HogQL query). `since` = the oldest
+ * Per-session pages + frustration signals for a set of session ids (one HogQL query). `from` (extrasArgs) = the oldest
  * recording's start: the scan covers those sessions' days, not the last 90.
  */
-async function sessionExtras(ids: string[], since: number | null) {
+async function sessionExtras(ids: string[], from: string) {
   const safe = ids.filter(isUuid).slice(0, 200);
   const out = new Map<string, { pages: string[]; pageviews: number; rage: number; dead: number }>();
   if (!safe.length) return out;
-  const from = new Date(Math.max(since != null && Number.isFinite(since) ? since - 3600_000 : 0, Date.now() - 90 * 86400_000)).toISOString();
   const rows = await hogql(
     `SELECT properties.$session_id AS sid,
         groupUniqArrayIf(properties.$pathname, event = '$pageview') AS pages,
@@ -248,6 +254,31 @@ async function dsaSessions(days: number): Promise<Map<string, { course: SessionC
   );
   const out = new Map<string, { course: SessionCourse; staging: boolean }>();
   for (const r of rows) if (r[0]) out.set(String(r[0]), { course: num(r[1]) ? "dsa" : "sdm-dsa", staging: !!num(r[2]) });
+  return out;
+}
+
+/**
+ * dsaSessions' rule for given sessions only: id → class for those of `ids` that visited /dsa in the last `days` (+1)
+ * days (absent = "sdm"). Filtering by session id makes it a small query instead of a scan of every pageview.
+ */
+async function sessionClasses(ids: string[], days: number): Promise<Map<string, { course: SessionCourse; staging: boolean }>> {
+  const safe = ids.filter(isUuid);
+  const out = new Map<string, { course: SessionCourse; staging: boolean }>();
+  for (let i = 0; i < safe.length; i += COURSE_IDS_MAX) {
+    const chunk = safe.slice(i, i + COURSE_IDS_MAX);
+    const rows = await hogql(
+      `SELECT properties.$session_id AS sid,
+          argMin(${DSA_PATH_SQL}, timestamp) AS entry_dsa,
+          max(${STAGING_HOST_SQL}) AS stg
+        FROM events
+        WHERE event = '$pageview' AND timestamp > now() - INTERVAL ${days + 1} DAY AND properties.$session_id IN (${chunk.map((s) => `'${s}'`).join(", ")}) ${INTERNAL}
+        GROUP BY sid
+        HAVING countIf(${DSA_PATH_SQL}) > 0
+        LIMIT ${COURSE_IDS_MAX}`,
+      { name: "session_classes", ttlMs: 60_000 }
+    );
+    for (const r of rows) if (r[0]) out.set(String(r[0]), { course: num(r[1]) ? "dsa" : "sdm-dsa", staging: !!num(r[2]) });
+  }
   return out;
 }
 
@@ -304,9 +335,29 @@ async function computeRecordings(opts: { person?: string | null; path?: string |
           () => null
         )
       : Promise.resolve(null);
-  // class per session (needed for the filter and the row tag); a failed lookup shows everything as SDM rather than failing the list
-  const dsa = await dsaSessions(opts.days).catch(() => new Map<string, { course: SessionCourse; staging: boolean }>());
+  // class per session (needed for the filter and the row tag); a failed lookup shows those as SDM rather than failing
+  // the list. The DSA filters list every DSA session of the window, so they need the whole map (dsaSessions, a scan of
+  // every pageview: 1–15 s); every other view classifies only the sessions it is looking at (sessionClasses, the same
+  // rule for just those ids) once their page has arrived.
+  type SessionClass = { course: SessionCourse; staging: boolean };
+  const dsa = new Map<string, SessionClass>();
+  const wholeMap = course === "dsa" || course === "sdm-dsa";
+  const allDsa = wholeMap ? dsaSessions(opts.days).catch(() => new Map<string, SessionClass>()) : null;
+  const classified = new Set<string>();
+  const classify = async (ids: string[]) => {
+    if (wholeMap) return;
+    const todo = [...new Set(ids)].filter((id) => !classified.has(id));
+    if (!todo.length) return;
+    const found = await sessionClasses(todo, opts.days).catch(() => new Map<string, SessionClass>());
+    todo.forEach((id) => classified.add(id));
+    found.forEach((v, id) => dsa.set(id, v));
+  };
   const courseOf = (id: string): SessionCourse => dsa.get(id)?.course ?? "sdm";
+  // the default view's first raw page (no person filter: its request is known now) is asked alongside the lookups above
+  const scanning = !opts.person && !wholeMap && !(course === "all" && includeStaging && !opts.path);
+  const firstRaw = scanning ? listRecordings({ ...base, limit: "100", offset: "0" }) : null;
+  firstRaw?.catch(() => null);
+  if (allDsa) (await allDsa).forEach((v, id) => dsa.set(id, v));
   const mine = await personSessions;
   // the person the filter means (shown on the tab); without the lookup, a distinct id is mapped the slow way
   const person = mine?.person ?? (opts.person && !mine ? await resolvePersonId(opts.person).catch(() => opts.person) : opts.person) ?? null;
@@ -332,14 +383,35 @@ async function computeRecordings(opts: { person?: string | null; path?: string |
     return { results: all.slice(opts.offset, opts.offset + opts.limit), hasNext: all.length > opts.offset + opts.limit };
   };
 
+  /** sessionExtras for a page, asked early: per session its rows don't depend on the other ids, only on `from` */
+  let spec: { ids: Set<string>; from: string; p: ReturnType<typeof sessionExtras> } | null = null;
+  const speculate = (page: ApiRecording[]) => {
+    const a = extrasArgs(page);
+    const p = sessionExtras(a.ids, a.from);
+    p.catch(() => null);
+    return { ids: new Set(a.ids), from: a.from, p };
+  };
+
   let results: ApiRecording[];
   let hasNext: boolean;
   if (mine) {
     // one person: their sessions in the class, newest first (the person check in keep() is moot, and a recording from
     // before the merge can still carry the old person on it)
-    const ids = mine.ids.filter((id) => matchesCourse(course, courseOf(id)) && (includeStaging || !dsa.get(id)?.staging));
-    if (!ids.length) return { configured: true, recordings: [], hasNext: false, ...filtered };
-    ({ results, hasNext } = await allOf(ids));
+    // the class lookup and the listing of all their sessions run side by side; the listing is filtered to the class after
+    // (and the page's extras are asked for as soon as the listing is in, before the class is known; see speculate)
+    const value = sortValue[sort];
+    const listing = mine.ids.length
+      ? listRecordings({ ...base, session_ids: JSON.stringify(mine.ids), limit: String(mine.ids.length), offset: "0" }).then((l) => {
+          spec = speculate(l.results.filter(keepAll).sort((a, b) => value(b) - value(a)).slice(opts.offset, opts.offset + opts.limit));
+          return l;
+        })
+      : null;
+    const [, listed] = await Promise.all([classify(mine.ids), listing]);
+    const ids = new Set(mine.ids.filter((id) => matchesCourse(course, courseOf(id)) && (includeStaging || !dsa.get(id)?.staging)));
+    if (!ids.size || !listed) return { configured: true, recordings: [], hasNext: false, ...filtered };
+    const all = listed.results.filter((r) => ids.has(r.id) && keepAll(r)).sort((a, b) => value(b) - value(a));
+    results = all.slice(opts.offset, opts.offset + opts.limit);
+    hasNext = all.length > opts.offset + opts.limit;
   } else if (course === "dsa" || course === "sdm-dsa") {
     // the recordings API takes the session ids itself, so pages stay full and ordered: ask only for the sessions in the class
     const ids = [...dsa.entries()]
@@ -356,6 +428,7 @@ async function computeRecordings(opts: { person?: string | null; path?: string |
       ({ results, hasNext } = await allOf(ids));
     }
   } else if (course === "all" && includeStaging && !opts.path) {
+    // the class only tags rows here (every class is shown, staging included): asked for the page's sessions below
     const listed = await listRecordings({ ...base, limit: String(opts.limit), offset: String(opts.offset) });
     results = listed.results.filter(keepAll);
     hasNext = listed.hasNext;
@@ -367,23 +440,30 @@ async function computeRecordings(opts: { person?: string | null; path?: string |
     const kept: ApiRecording[] = [];
     let raw = 0;
     let more = true;
+    const value = sortValue[sort];
     for (let i = 0; i < MAX_SCANS && more && kept.length < want; i++, raw += RAW) {
-      const listed = await listRecordings({ ...base, limit: String(RAW), offset: String(raw) });
+      const listed = i === 0 && firstRaw ? await firstRaw : await listRecordings({ ...base, limit: String(RAW), offset: String(raw) });
+      if (i === 0) {
+        // the page this first raw page gives if the class filter drops nothing (the usual case): its extras are asked
+        // for alongside the class lookup, and used only if the final page turns out to be exactly these sessions
+        const guess = listed.results.filter(keepAll);
+        if (guess.length >= want) spec = speculate([...guess].sort((a, b) => value(b) - value(a)).slice(opts.offset, opts.offset + opts.limit));
+      }
+      await classify(listed.results.map((r) => r.id));
       kept.push(...listed.results.filter(keepAll));
       more = listed.hasNext;
     }
     // each raw page arrives in order, so `kept` already is; a stable sort on the same key guards ties across pages
-    const value = sortValue[sort];
     kept.sort((a, b) => value(b) - value(a));
     results = kept.slice(opts.offset, opts.offset + opts.limit);
     // (if the scan cap is hit first, older matches beyond it aren't offered)
     hasNext = kept.length > opts.offset + opts.limit;
   }
-  const starts = results.map((r) => Date.parse(r.start_time || "")).filter(Number.isFinite);
-  const extras = await sessionExtras(
-    results.map((r) => r.id),
-    starts.length ? Math.min(...starts) : null
-  );
+  const want = extrasArgs(results);
+  const [extras] = await Promise.all([
+    spec && spec.from === want.from && want.ids.every((id) => spec!.ids.has(id)) ? spec.p : sessionExtras(want.ids, want.from),
+    classify(results.map((r) => r.id)),
+  ]);
   return { configured: true, recordings: results.map((r) => mapRecording(r, extras.get(r.id), courseOf(r.id))), hasNext, ...filtered };
 }
 
