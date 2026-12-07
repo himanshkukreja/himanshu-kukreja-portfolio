@@ -4,7 +4,8 @@
 //    and browsers honour stale-while-revalidate in their own cache (stale HTML / RSC from disk);
 // 2. the hourly publishing job (vercel.json crons on Vercel): /api/cron/publish-due;
 // 3. the nightly database backup to R2 (cloudflare/db-backup.ts), from the same hourly cron;
-// 4. the daily analytics_events retention (cloudflare/analytics-retention.ts), off unless ANALYTICS_RETENTION is set.
+// 4. the daily analytics_events retention (cloudflare/analytics-retention.ts), off unless ANALYTICS_RETENTION is set;
+// 5. every 10 minutes, the admin dashboards' warm-up (/api/cron/admin-warm, src/lib/admin/warm.ts).
 // (Cache header approach from the Markdrop session's Workers audit, Nov 2026.)
 // @ts-expect-error built by `opennextjs-cloudflare build`
 import { default as handler } from "../.open-next/worker.js";
@@ -114,12 +115,27 @@ export default {
     if (cache && key) return store({ cache, key, kv: env.PAGES, kvKey: key.url }, request, res, ctx);
     return finish(request, res);
   },
-  async scheduled(event: { scheduledTime?: number }, env: unknown, ctx: Ctx) {
+  async scheduled(event: { scheduledTime?: number; cron?: string }, env: unknown, ctx: Ctx) {
+    if (event.cron === ADMIN_WARM_CRON) {
+      // a one-off token on this isolate's global: the route answers only the request made right here (never sent over the network)
+      const token = crypto.randomUUID();
+      (globalThis as unknown as Record<symbol, string>)[Symbol.for("sdm.admin-warm-token")] = token;
+      ctx.waitUntil(
+        handler
+          .fetch(new Request("https://systemdesignmastery.dev/api/cron/admin-warm", { headers: { "x-admin-warm": token } }), env, ctx)
+          .then((r: Response) => r.body?.cancel())
+          .catch((e: unknown) => console.error("admin-warm failed", e))
+      );
+      return;
+    }
     ctx.waitUntil(handler.fetch(new Request("https://systemdesignmastery.dev/api/cron/publish-due"), env, ctx));
     ctx.waitUntil(maybeBackup(env as BackupEnv, event.scheduledTime ?? Date.now()).catch((e) => console.error("db-backup failed", e)));
     ctx.waitUntil(maybeRetain(env as RetentionEnv, event.scheduledTime ?? Date.now()).catch((e) => console.error("analytics-retention failed", e)));
   },
 };
+
+/** every 10 minutes (wrangler.jsonc, production only): the admin dashboards' warm-up (src/lib/admin/warm.ts); the hourly cron runs the rest */
+const ADMIN_WARM_CRON = "*/10 * * * *";
 
 type Kv = {
   get(key: string, opts: { type: "arrayBuffer"; cacheTtl?: number }): Promise<ArrayBuffer | null>;

@@ -3,7 +3,7 @@
  * Pure (no Supabase, no server-only) so it can be unit-tested against exported data.
  */
 import { channelFor, cleanHost, isOwnHost, type Channel } from "@/lib/analytics/channels";
-import { isBotUA, parseUA } from "@/lib/analytics/ua";
+import { isBotUA, parseUA as parseUAFresh, type ParsedUA } from "@/lib/analytics/ua";
 import { disguisedBotReason } from "@/lib/analytics/botRules";
 
 /** Columns selected from analytics_events (keep in sync with load.ts). */
@@ -71,6 +71,21 @@ export type Ev = {
   fp: string;
   internal: boolean;
 };
+
+/**
+ * parseUA once per distinct user agent (a few hundred across the whole table; every row used to parse its own, twice).
+ * The parsed value is shared: read-only.
+ */
+const uaMemo = new Map<string, ParsedUA>();
+function parseUA(ua: string | null | undefined): ParsedUA {
+  const k = ua || "";
+  let p = uaMemo.get(k);
+  if (!p) {
+    if (uaMemo.size >= 5000) uaMemo.clear();
+    uaMemo.set(k, (p = parseUAFresh(k)));
+  }
+  return p;
+}
 
 const DC_CITIES = /^(Ashburn|Boydton|Council Bluffs|The Dalles|Manassas|Quincy|Moncks Corner|Lenoir|Prineville|Forest City|Boardman)$/i;
 

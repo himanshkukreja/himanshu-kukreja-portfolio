@@ -144,15 +144,18 @@ const windowMs = (a: ReportArgs) => {
 };
 const revalidateFor = (a: ReportArgs) => (windowMs(a) <= 2 * 86_400_000 ? 60 : windowMs(a) <= 8 * 86_400_000 ? 300 : 600);
 const maxAgeFor = (a: ReportArgs) => (windowMs(a) <= 2 * 86_400_000 ? 900 : windowMs(a) <= 8 * 86_400_000 ? 3600 : 6 * 3600);
+/** the Traffic and Overview pages' default views (the warm-up cron keeps them, lib/admin/warm.ts) */
+const defaultView = (a: ReportArgs) => !a.f && !a.from && !a.to && (a.range === "7d" || a.range === "30d");
 const opts = { revalidate: revalidateFor, maxAge: maxAgeFor };
+const warmOpts = { ...opts, warm: defaultView };
 
-export const cachedOverview = sharedCache("traffic_overview", (a: ReportArgs) => overviewReport(paramsOf(a)), opts);
-export const cachedBreakdowns = sharedCache("traffic_breakdowns", (a: ReportArgs) => breakdownsReport(paramsOf(a)), opts);
-export const cachedPages = sharedCache("traffic_pages", (a: ReportArgs) => pagesReport(paramsOf(a)), opts);
-export const cachedEvents = sharedCache("traffic_events", (a: ReportArgs) => eventsReport(paramsOf(a)), opts);
+export const cachedOverview = sharedCache("traffic_overview", (a: ReportArgs) => overviewReport(paramsOf(a)), warmOpts);
+export const cachedBreakdowns = sharedCache("traffic_breakdowns", (a: ReportArgs) => breakdownsReport(paramsOf(a)), warmOpts);
+export const cachedPages = sharedCache("traffic_pages", (a: ReportArgs) => pagesReport(paramsOf(a)), warmOpts);
+export const cachedEvents = sharedCache("traffic_events", (a: ReportArgs) => eventsReport(paramsOf(a)), warmOpts);
 export const cachedFunnel = sharedCache("traffic_funnel", (a: ReportArgs, steps: string | null) => funnelReport(paramsOf(a), steps), opts);
 /** last 8 weeks whatever the range (the range only shows in its window meta) */
-export const cachedRetention = sharedCache("traffic_retention", (a: ReportArgs) => retentionReport(paramsOf(a)), { revalidate: 600, maxAge: 6 * 3600 });
+export const cachedRetention = sharedCache("traffic_retention", (a: ReportArgs) => retentionReport(paramsOf(a)), { revalidate: 600, maxAge: 6 * 3600, warm: (a) => !a.f && !a.from && !a.to });
 /** visitors on the site now (admin rail badge on every page + Traffic's live card): 20 s */
 export const cachedLive = sharedCache("traffic_live", (f: string | null, me: string | null) => liveReport({ filters: parseFilters(f), meUser: me, now: Date.now() }), {
   revalidate: 20,

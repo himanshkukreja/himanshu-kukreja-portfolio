@@ -138,7 +138,7 @@ async function computePeople(opts: { q: string; days: number; kind: "all" | "ide
   return { configured: true, people, days: opts.days };
 }
 
-export const getPeople = sharedCache("journeys_people", computePeople, { revalidate: 120, maxAge: 3600 });
+export const getPeople = sharedCache("journeys_people", computePeople, { revalidate: 120, maxAge: 3600, warm: (o) => !o.q.trim() && o.kind === "all" });
 
 /* ───────────────────────────── recordings ───────────────────────────── */
 
@@ -468,7 +468,7 @@ async function computeRecordings(opts: { person?: string | null; path?: string |
 }
 
 /** Replay list (Journeys → Recordings, person pages): shared across instances, 60 s. */
-export const getRecordings = sharedCache("journeys_recordings", computeRecordings, { revalidate: 60, maxAge: 900 });
+export const getRecordings = sharedCache("journeys_recordings", computeRecordings, { revalidate: 60, maxAge: 900, warm: (o) => !o.person && !o.path && !o.offset });
 
 const LEARNERS_MAX = 500;
 
@@ -517,7 +517,7 @@ async function computeRecordingLearners(days: number): Promise<RecordingLearners
 }
 
 /** Learner picker on Journeys → Recordings: shared across instances, 2 min. */
-export const getRecordingLearners = sharedCache("journeys_recording_learners", computeRecordingLearners, { revalidate: 120, maxAge: 1800 });
+export const getRecordingLearners = sharedCache("journeys_recording_learners", computeRecordingLearners, { revalidate: 120, maxAge: 1800, warm: () => true });
 
 /** Turn on sharing for one recording and return PostHog's embeddable player URL. */
 export async function shareRecording(id: string, enabled = true): Promise<EmbedRes> {

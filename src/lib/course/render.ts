@@ -361,6 +361,11 @@ export type RenderOpts = {
   courseRefs?: CourseRefResolver;
   /** DSA Mastery lessons and problems (src/lib/course/detect/dsa.ts): its directives, beats as stages; absent for SDM */
   dsa?: DsaRenderOpts;
+  /**
+   * stop once the stage list is known (lessonStages()): each stage's id, title and minutes come from the parsed
+   * markdown before any block is rendered, so the code highlighting and HTML passes are skipped; html is "".
+   */
+  stagesOnly?: boolean;
 };
 
 export async function renderLessonDetailed(markdown: string, opts: RenderOpts): Promise<{ lesson: RenderedLesson; stats: RenderStats }> {
@@ -508,6 +513,7 @@ export async function renderLessonDetailed(markdown: string, opts: RenderOpts): 
     stages.push({ id: head.id, label: head.label, title: head.title, minutes, ...(head.budget ? { budgetMinutes: head.budget } : {}) });
     if (head.core) coreIdx++;
     if (s.heading) toc.push({ id: head.id, text: stripEmoji(toText(s.heading)), level: 1, kind: "part", stageId: head.id });
+    if (opts.stagesOnly) continue;
 
     const content = await processBlocks(s.nodes as AnyNode[], ctx);
     await renderNestedCode(content, ctx);
@@ -569,6 +575,9 @@ export async function renderLessonDetailed(markdown: string, opts: RenderOpts): 
     );
   }
   count(ctx, "stages", stages.length);
+  const contentVersion = () => createHash("sha1").update(markdown).digest("hex").slice(0, 12);
+  if (opts.stagesOnly)
+    return { lesson: { html: "", title, subtitle, stages, toc, readingMinutes: stages.reduce((a, s) => a + s.minutes, 0), contentVersion: contentVersion(), ...(mission ? { mission } : {}) }, stats };
 
   /* mdast(+sd) → hast */
   const handlers = {
@@ -598,7 +607,7 @@ export async function renderLessonDetailed(markdown: string, opts: RenderOpts): 
       stages,
       toc,
       readingMinutes,
-      contentVersion: createHash("sha1").update(markdown).digest("hex").slice(0, 12),
+      contentVersion: contentVersion(),
       ...(mission ? { mission } : {}),
     },
     stats,
@@ -607,4 +616,9 @@ export async function renderLessonDetailed(markdown: string, opts: RenderOpts): 
 
 export async function renderLesson(markdown: string, opts: RenderOpts): Promise<RenderedLesson> {
   return (await renderLessonDetailed(markdown, opts)).lesson;
+}
+
+/** A lesson's stage list without rendering it (the same list renderLesson returns, at a fraction of the CPU). */
+export async function lessonStages(markdown: string, opts: RenderOpts): Promise<Stage[]> {
+  return (await renderLessonDetailed(markdown, { ...opts, stagesOnly: true })).lesson.stages;
 }

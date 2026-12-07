@@ -48,6 +48,7 @@ async function memoReport(opts: { days: number; origin: string; fresh?: boolean 
 const sharedGaps = sharedCache("gaps_report", (days: number, origin: string, sample: boolean) => memoReport({ days, origin, fresh: sample !== gapFixtures() }), {
   revalidate: 300,
   maxAge: 3600,
+  warm: (_days, _origin, sample) => !sample,
 });
 
 /**

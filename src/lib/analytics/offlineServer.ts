@@ -194,6 +194,7 @@ export const getOffline = sharedCache("offline", computeOffline, {
   revalidate: (days) => (days <= 1 ? 120 : 600),
   maxAge: (days) => (days <= 1 ? 1800 : 6 * 3600),
   keep: (v) => !Object.keys(v.errors).length,
+  warm: (days) => days >= 7,
 });
 
 /** Zero-filled buckets for the chart (hours for 24h, weeks past 90 days, days otherwise). */

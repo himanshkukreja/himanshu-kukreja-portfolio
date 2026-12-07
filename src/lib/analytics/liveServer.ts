@@ -82,7 +82,7 @@ async function computeHead(): Promise<LiveHeadRes> {
  * Any age is served at once (the page shows "updated N ago" from generatedAt and asks again a few seconds later,
  * by which time the background refresh has landed): the first paint never waits for PostHog.
  */
-export const getLiveHead = sharedCache("live_head", computeHead, { revalidate: 30, maxAge: 86400 });
+export const getLiveHead = sharedCache("live_head", computeHead, { revalidate: 30, maxAge: 86400, warm: () => true });
 
 /* ───────────────────────────── sessions ───────────────────────────── */
 
@@ -195,7 +195,7 @@ async function computeSessions(window: LiveWindow, filter: LiveFilter, before: s
 }
 
 /** the newest page refreshes every 30 s; older pages (`before`) barely change */
-const latestSessions = sharedCache("live_sessions", (window: LiveWindow, filter: LiveFilter, course: Course, staging: boolean) => computeSessions(window, filter, null, course, staging), { revalidate: 30, maxAge: 86400 });
+const latestSessions = sharedCache("live_sessions", (window: LiveWindow, filter: LiveFilter, course: Course, staging: boolean) => computeSessions(window, filter, null, course, staging), { revalidate: 30, maxAge: 86400, warm: (_w, filter, _c, staging) => filter === "all" && !staging });
 const olderSessions = sharedCache("live_sessions_before", computeSessions, { revalidate: 120, maxAge: 1800 });
 
 export function getLiveSessions(opts: { window: LiveWindow; filter: LiveFilter; before?: string | null; course?: Course; staging?: boolean }): Promise<LiveSessionsRes> {

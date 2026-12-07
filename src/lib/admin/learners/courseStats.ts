@@ -1,6 +1,7 @@
 import "server-only";
 import { sharedCache } from "@/lib/admin/sharedCache";
-import { getStages, lessonTitle } from "./course";
+import { getCourseIndex, getStages, lessonTitle } from "./course";
+import { getDataset } from "./dataset";
 import { buildModel, cappedTime, dowHour, eventLesson, eventName, LEARNERS_DATA_TAG, RANGE_MS } from "./compute";
 import type { AdminRange, CourseAnalytics, CourseLessonStat, StageDropoff } from "./types";
 
@@ -205,10 +206,11 @@ async function computeGetCourseAnalytics(range: AdminRange, tz: string): Promise
 
 /** Stage drop-off for one lesson: stage_reach / stage_done events, else learning_progress.completed_stages. */
 async function computeGetStageDropoff(week: string, lesson: string, tz: string): Promise<StageDropoff> {
-  const model = await buildModel(tz);
-  const { ds, idx } = model;
-  const stages = await getStages(week, lesson);
-  const adminIds = new Set(model.users.filter((u) => u.row.isAdmin).map((u) => u.row.id));
+  void tz; // part of the cache key (the route passes it); nothing here depends on it
+  // the data set and course only: the learner model (positions, MCQ keys, stage lists of every position) isn't needed
+  const [ds, idx, stages] = await Promise.all([getDataset(), getCourseIndex(), getStages(week, lesson)]);
+  // the model's admins (compute.ts modelOf: isAdmin)
+  const adminIds = new Set(ds.users.filter((u) => ds.admins.has(u.email.toLowerCase())).map((u) => u.id));
   const reach = new Map<string, Set<string>>();
   const done = new Map<string, Set<string>>();
   const add = (m: Map<string, Set<string>>, stage: string, who: string) => {
@@ -249,6 +251,6 @@ async function computeGetStageDropoff(week: string, lesson: string, tz: string):
 }
 
 /** Shared data cache (see compute.ts): course analytics 5 min, one lesson's stage drop-off 5 min. */
-export const getCourseAnalytics = sharedCache("course_analytics", computeGetCourseAnalytics, { revalidate: 300, maxAge: 3600, tags: [LEARNERS_DATA_TAG] });
+export const getCourseAnalytics = sharedCache("course_analytics", computeGetCourseAnalytics, { revalidate: 300, maxAge: 3600, tags: [LEARNERS_DATA_TAG], warm: () => true });
 
 export const getStageDropoff = sharedCache("course_stage_dropoff", computeGetStageDropoff, { revalidate: 300, maxAge: 3600, tags: [LEARNERS_DATA_TAG] });

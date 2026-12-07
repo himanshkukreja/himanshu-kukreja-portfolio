@@ -6,7 +6,7 @@
  */
 import { dropInternal } from "@/lib/analytics/excludeServer";
 import { supabase } from "@/lib/supabase";
-import { allEvents, eventsHeld, EVENT_COLUMNS, type StoredEvent } from "@/lib/admin/eventStore";
+import { eventSnapshot, eventsHeld, EVENT_COLUMNS, rowAt, str, windowIndexes, type StoredEvent } from "@/lib/admin/eventStore";
 import { normalise, type Ev, type RawRow } from "./model";
 import { prepare, type Dataset } from "./report";
 
@@ -20,7 +20,10 @@ const SHORT_MS = 26 * 3_600_000;
 async function windowRows(from: number, to: number): Promise<StoredEvent[]> {
   const fromIso = new Date(from).toISOString();
   const toIso = new Date(to).toISOString();
-  if (eventsHeld() || to - from > SHORT_MS) return (await allEvents()).filter((r) => r.created_at >= fromIso && r.created_at < toIso);
+  if (eventsHeld() || to - from > SHORT_MS) {
+    const snap = await eventSnapshot();
+    return windowIndexes(snap, fromIso, toIso).map((i) => rowAt(snap, i));
+  }
   const out: StoredEvent[] = [];
   for (let o = 0; ; o += PAGE) {
     const { data, error } = await supabase
@@ -103,7 +106,8 @@ export function meVisitors(userId: string): Promise<Set<string>> {
   return cached(`me:${userId}`, 5 * 60_000, async () => {
     if (!eventsHeld()) return distinctVisitors((q) => q.eq("user_id", userId));
     const found = new Set<string>();
-    for (const r of await allEvents()) if (r.user_id === userId) found.add(r.visitor_id as string);
+    const snap = await eventSnapshot();
+    for (let i = 0; i < snap.n; i++) if (str(snap, "user_id", i) === userId) found.add(str(snap, "visitor_id", i) as string);
     return found;
   });
 }
@@ -156,9 +160,10 @@ export async function priorVisitors(ids: string[], before: number): Promise<Set<
     const want = new Set(ids);
     found = new Set<string>();
     // oldest first: stop at the window start
-    for (const r of await allEvents()) {
-      if (Date.parse(r.created_at) >= before) break;
-      const v = r.visitor_id as string | null;
+    const snap = await eventSnapshot();
+    for (let i = 0; i < snap.n; i++) {
+      if (snap.t[i] >= before) break;
+      const v = str(snap, "visitor_id", i);
       if (v && want.has(v)) found.add(v);
     }
   }

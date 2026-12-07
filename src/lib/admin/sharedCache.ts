@@ -59,6 +59,11 @@ type Opts<A extends unknown[], T> = {
   keep?: (v: T) => boolean;
   /** past maxAge with an older copy at hand: how long to wait for the fresh value before showing the older one */
   staleWaitMs?: number;
+  /**
+   * A view the admin opens first (a page's default range, no search or filter): calls with these arguments are noted
+   * in KV (warm registry) and the warm-up cron (lib/admin/warm.ts) keeps their entries from expiring.
+   */
+  warm?: (...args: A) => boolean;
 };
 
 /** thrown inside the cached function to hand a value back without storing it */
@@ -162,6 +167,59 @@ export async function invalidateShared(tag: string): Promise<void> {
   const map = { ...cur, [tag]: now };
   epochs = { read: now, map };
   await kvPutJson(EPOCH_KEY, map, 30 * 86_400);
+}
+
+/* ───────────────────────────── warm registry ───────────────────────────── */
+
+/**
+ * The cron warm-up's list: which entries (name + arguments) the admin opened lately, and when the admin last opened
+ * any. Noted by the wrapper below (sharedCache opts.warm), merged into one KV value at most every WARM_NOTE_MS per
+ * isolate (or at once for an entry this isolate hasn't noted). Entries unused for WARM_FORGET_MS drop out.
+ */
+export const WARM_KEY = `${KV_PREFIX}~warm`;
+const WARM_NOTE_MS = 10 * 60_000;
+const WARM_FORGET_MS = 3 * 86_400_000;
+export type WarmEntry = { name: string; args: unknown[]; last: number };
+export type WarmRegistry = { at: number; entries: Record<string, WarmEntry> };
+const noted = new Map<string, WarmEntry>();
+let notedFlush = 0;
+
+function noteUse(name: string, args: unknown[]) {
+  const id = `${name}:${JSON.stringify(args)}`;
+  const now = Date.now();
+  const isNew = !noted.has(id);
+  noted.set(id, { name, args, last: now });
+  if (!isNew && now - notedFlush < WARM_NOTE_MS) return;
+  notedFlush = now;
+  const mine = Object.fromEntries(noted);
+  background(
+    kvGetJson<WarmRegistry>(WARM_KEY)
+      .catch(() => null)
+      .then((cur) => {
+        const entries: Record<string, WarmEntry> = {};
+        for (const [k, e] of Object.entries({ ...(cur?.value?.entries ?? {}) })) if (now - e.last < WARM_FORGET_MS) entries[k] = e;
+        for (const [k, e] of Object.entries(mine)) if (!entries[k] || entries[k].last < e.last) entries[k] = e;
+        return kvPutJson(WARM_KEY, { at: Math.max(now, cur?.value?.at ?? 0), entries } satisfies WarmRegistry, 7 * 86_400);
+      })
+  );
+}
+
+/** Warm-up of one entry: "fresh" (left alone), "refreshed", "unkept" (computed, not stored), "no-kv". */
+export type WarmResult = "fresh" | "refreshed" | "unkept" | "no-kv";
+/** "active": the admin used the dashboards within the last couple of hours; "idle": within the last day */
+export type WarmMode = "active" | "idle";
+const warmers = new Map<string, (mode: WarmMode, args: unknown[]) => Promise<WarmResult>>();
+/** the warm-up of every warmable cache defined in the modules loaded so far, by name */
+export const warmerFor = (name: string) => warmers.get(name);
+
+/**
+ * When an entry counts as near expiry for the cron (every 10 minutes): while the admin is active, 20 min before
+ * maxAge (so a page opened between two runs is served from a copy younger than maxAge, at once); while idle (a day at
+ * most), every 6 h, so entries never go missing and a first open after a quiet spell waits at most staleWaitMs.
+ */
+export function warmAfterS(mode: WarmMode, revalidateS: number, maxAgeS: number): number {
+  const active = Math.max(revalidateS, maxAgeS - 1200, 540);
+  return mode === "active" ? active : Math.max(active, 6 * 3600 - 300);
 }
 
 export function sharedCache<A extends unknown[], T>(name: string, fn: (...args: A) => Promise<T>, opts: Opts<A, T>): (...args: A) => Promise<T> {
@@ -315,7 +373,29 @@ export function sharedCache<A extends unknown[], T>(name: string, fn: (...args: 
     return fresh ? fresh.v : hit.v;
   };
 
+  if (opts.warm)
+    warmers.set(name, async (mode, raw) => {
+      const args = raw as A;
+      if (!adminKv()) return "no-kv";
+      const rv = revalidateOf(args);
+      const key = await kvKey(name, args);
+      const [stored, ep] = await Promise.all([kvGetJson<Stamped<T>>(key).catch(() => null), readEpochs()]);
+      const s = stored?.value;
+      const age = s && typeof s.at === "number" && s.at > epochOf(ep, tags) ? (Date.now() - s.at) / 1000 : Infinity;
+      if (age < warmAfterS(mode, rv, maxAgeOf(args, rv))) return "fresh";
+      refreshedAt.set(key, Date.now());
+      const r = await computeKv(key, args, true);
+      return r instanceof Unkept ? "unkept" : "refreshed";
+    });
+
   return (...args: A): Promise<T> => {
+    if (opts.warm && adminKv()) {
+      try {
+        if (opts.warm(...args)) noteUse(name, args);
+      } catch {
+        // a bad predicate never fails the read
+      }
+    }
     if (adminKv()) return viaKv(args);
     const key = JSON.stringify(args);
     return (async () => {

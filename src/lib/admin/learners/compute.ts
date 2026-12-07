@@ -246,9 +246,19 @@ export type Model = {
 };
 
 /** Build every learner's model. Stages for estimated positions are resolved here (cached per lesson). */
+/**
+ * The last model built in this isolate, reused while its data set is the one getDataset() still hands out (it is
+ * memoised 30 s): the learners base, course analytics and the warm-up cron build from the same data one after
+ * another. Settled values only (Workers: never a promise another request created).
+ */
+let lastModel: { ds: Dataset; idx: CourseIndex; tz: string; model: Model } | null = null;
+
 export async function buildModel(tz: string, opts: { fresh?: boolean } = {}): Promise<Model> {
   const [ds, idx] = await Promise.all([getDataset(opts), getCourseIndex()]);
-  return modelOf(ds, idx, tz);
+  if (lastModel && lastModel.ds === ds && lastModel.idx === idx && lastModel.tz === tz) return lastModel.model;
+  const model = await modelOf(ds, idx, tz);
+  lastModel = { ds, idx, tz, model };
+  return model;
 }
 
 /**
@@ -846,7 +856,7 @@ function summaryOf(model: Model, prep: SummaryPrep, range: AdminRange, k: Learne
  * every progress row and event. A reset (POST /api/admin/learners/:id/reset) invalidates the tag.
  */
 export const LEARNERS_DATA_TAG = "admin-learners-data";
-export const getLearnersBase = sharedCache("learners_base", computeLearnersBase, { revalidate: 60, maxAge: 1800, tags: [LEARNERS_DATA_TAG] });
+export const getLearnersBase = sharedCache("learners_base", computeLearnersBase, { revalidate: 60, maxAge: 1800, tags: [LEARNERS_DATA_TAG], warm: () => true });
 
 export async function getLearners(query: LearnersQuery): Promise<LearnersResponse> {
   return learnersPage(await getLearnersBase(query.tz), query);

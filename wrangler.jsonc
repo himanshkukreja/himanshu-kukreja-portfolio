@@ -59,8 +59,9 @@
     ]
   },
   "migrations": [{ "tag": "v1", "new_sqlite_classes": ["DOQueueHandler", "DOShardedTagCache"] }],
-  // hourly: scheduled publishing; at 21-23 UTC also the database backup (once a day, retried while it fails)
-  "triggers": { "crons": ["7 * * * *"] },
+  // hourly: scheduled publishing; at 21-23 UTC also the database backup (once a day, retried while it fails).
+  // every 10 min: the admin dashboards' warm-up (src/lib/admin/warm.ts; one KV read when no admin was on in 24 h)
+  "triggers": { "crons": ["7 * * * *", "*/10 * * * *"] },
   "env": {
     "staging": {
       "name": "sdm-course-staging",

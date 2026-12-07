@@ -304,8 +304,8 @@ export const r2Store = (bucket: R2Like): ArchiveStore => ({
   },
 });
 
-/** the admin's copy of the table in KV (src/lib/admin/eventStore.ts KEY) */
-const EVENT_STORE_KEY = "admin:analytics-events:v1";
+/** the admin's copy of the table in KV (src/lib/admin/eventStore.ts KEY; v1 = the row-object copy before 7 Dec 2026) */
+const EVENT_STORE_KEYS = ["admin:analytics-events:v2", "admin:analytics-events:v1"];
 
 /**
  * Called by the hourly cron. Does nothing unless ANALYTICS_RETENTION is "on" or "dry-run" (default: off; staging has
@@ -351,7 +351,7 @@ export async function maybeRetain(env: RetentionEnv, scheduledTime: number, log:
   if (mode === "on") {
     const body = new TextEncoder().encode(JSON.stringify(report, null, 1));
     await env.DB_BACKUPS!.put(runKey, body, { httpMetadata: { contentType: "application/json" }, sha256: await sha256Hex(body) });
-    if (report.deleted && env.PAGES) await env.PAGES.delete(EVENT_STORE_KEY).catch(() => {});
+    if (report.deleted && env.PAGES) await Promise.all(EVENT_STORE_KEYS.map((k) => env.PAGES!.delete(k).catch(() => {})));
   }
   if (!report.ok) console.error(`analytics-retention errors: ${report.errors.join(" | ")}`);
   else log(`analytics-retention (${mode}): ${mode === "on" ? `deleted ${report.deleted}` : `would delete ${report.archivable}`} rows in ${report.ms} ms`);

@@ -2,8 +2,10 @@ import "server-only";
 import { COURSE_ID, getCourseMap } from "@/lib/learn/course";
 import { getLearningResource } from "@/lib/github";
 import { parseMCQMarkdown } from "@/lib/mcq-parser";
-import { getLessonStages } from "@/lib/learn/actions";
+import { lessonStages } from "@/lib/course/render";
+import type { LessonKind } from "@/lib/course/types";
 import type { CourseLesson, CourseMap } from "@/lib/learn/types";
+import { RENDER_VERSION } from "@/generated/render-version";
 import { background } from "@/lib/platform";
 import { contentManifest } from "@/lib/content-r2";
 import { adminKv, kvGetJson, kvPutJson } from "@/lib/admin/kv";
@@ -186,41 +188,71 @@ export async function getMcqKey(week: string, slug: string): Promise<McqKey | nu
 
 export type StageRef = { id: string; label: string; title: string; minutes: number };
 
-/** Stage list of a lesson (rendered from the markdown; cached 5 min by the Learn action). */
-export async function getStages(week: string, slug: string): Promise<StageRef[]> {
+const SAFE = /^[A-Za-z0-9._-]{1,120}$/;
+
+/**
+ * One lesson's stage list, as the reader's renderer makes it (the list getLessonStages returns), but stages-only: the
+ * markdown is parsed and split, the blocks aren't rendered (no code highlighting, no HTML), ~2.4x less CPU.
+ * [] for MCQ files and failed reads.
+ */
+async function renderStages(key: string): Promise<StageRef[]> {
+  const [week, slug] = key.split("/");
+  if (!SAFE.test(week || "") || !SAFE.test(slug || "")) return [];
   try {
-    return await getLessonStages(week, slug);
+    const data = await getLearningResource(week, slug);
+    if (!data || data.resource.type === "mcq") return [];
+    const stages = await lessonStages(data.content, { kind: data.resource.type as LessonKind });
+    return stages.map((s) => ({ id: s.id, label: s.label, title: s.title, minutes: s.minutes }));
   } catch {
     return [];
   }
 }
 
+/** Stage list of a lesson (from the stage-list cache below). */
+export async function getStages(week: string, slug: string): Promise<StageRef[]> {
+  const k = `${week}/${slug}`;
+  return (await getStageLists([k])).get(k) ?? [];
+}
+
 /**
- * Stage lists of many lessons at once (learner positions). Rendering a lesson to get its stages is the costliest step
- * of a learner report (the full markdown + code highlighting pipeline, ~0.1–1 s of CPU per lesson on Workers), and the
- * per-isolate cache behind getStages rarely hits on Cloudflare. A lesson's stages change only with its content, so
- * on Cloudflare the lists are kept in KV per content commit (R2 manifest sha) and deployment: each lesson is rendered
- * once per release, not once per cold isolate. Empty lists (MCQ files, failed reads) are never stored.
+ * Stage lists of many lessons at once (learner positions, a lesson's stage drop-off). A lesson's stages change only
+ * with its content or the renderer, so on Cloudflare the lists are kept in KV per content commit (R2 manifest sha)
+ * and render-pipeline fingerprint (RENDER_VERSION, generated at build from the renderer's sources): a lesson is
+ * rendered once per content release or renderer change, not once per cold isolate or deploy. Empty lists (MCQ files,
+ * failed reads) are never stored. Elsewhere (next dev, scripts) a per-instance memo for 5 minutes.
  */
 const STAGES_TTL_S = 30 * 86_400;
+const MEMO_MS = 5 * 60_000;
 let stageSlot: { key: string; lists: Record<string, StageRef[]> } | null = null;
+const stageMemo = new Map<string, { at: number; list: StageRef[] }>();
 
 const deploymentId = () =>
   (globalThis as unknown as Record<symbol, { env?: { CF_VERSION_METADATA?: { id?: string } } } | undefined>)[Symbol.for("__cloudflare-context__")]?.env?.CF_VERSION_METADATA?.id ?? "";
 
+/** the KV key of the current content + renderer's stage lists, or null outside Cloudflare */
+export async function stageListsKey(): Promise<string | null> {
+  if (!adminKv()) return null;
+  const sha = await contentManifest("sdm").then((m) => m?.sha ?? null, () => null);
+  return sha ? `admin:stages:v2:${sha}:${RENDER_VERSION || deploymentId()}` : null;
+}
+
 export async function getStageLists(keys: string[]): Promise<Map<string, StageRef[]>> {
   const out = new Map<string, StageRef[]>();
   const want = Array.from(new Set(keys));
-  const render = (k: string) => {
-    const [w, s] = k.split("/");
-    return getStages(w, s);
-  };
-  const sha = adminKv() && want.length ? await contentManifest("sdm").then((m) => m?.sha ?? null, () => null) : null;
-  if (!sha) {
-    await Promise.all(want.map(async (k) => out.set(k, await render(k))));
+  const kvKey = want.length ? await stageListsKey() : null;
+  if (!kvKey) {
+    await Promise.all(
+      want.map(async (k) => {
+        const hit = stageMemo.get(k);
+        if (hit && Date.now() - hit.at < MEMO_MS) return out.set(k, hit.list);
+        const list = await renderStages(k);
+        if (stageMemo.size > 500) stageMemo.clear();
+        stageMemo.set(k, { at: Date.now(), list });
+        out.set(k, list);
+      })
+    );
     return out;
   }
-  const kvKey = `admin:stages:v1:${sha}:${deploymentId()}`;
   if (!stageSlot || stageSlot.key !== kvKey) {
     const stored = await kvGetJson<Record<string, StageRef[]>>(kvKey).catch(() => null);
     stageSlot = { key: kvKey, lists: stored?.value && typeof stored.value === "object" ? stored.value : {} };
@@ -230,7 +262,7 @@ export async function getStageLists(keys: string[]): Promise<Map<string, StageRe
   await Promise.all(
     want.map(async (k) => {
       if (Array.isArray(known[k])) return out.set(k, known[k]);
-      const list = await render(k);
+      const list = await renderStages(k);
       if (list.length) added[k] = list;
       out.set(k, list);
     })

@@ -15,8 +15,8 @@ import type { NotConfigured, PhStatus } from "./journeys";
  * - Sharing (embed): PATCH {host}/api/projects/{id}/session_recordings/{sid}/sharing/ { enabled: true }
  *   → access_token → iframe {host}/embedded/{access_token}
  *
- * PostHog's query API allows 3 concurrent queries and 240/min per project: requests here go
- * through a 3-slot queue and results are cached in memory for a short TTL.
+ * PostHog's query API allows 3 concurrent queries and 240/min per project: requests here wait for one of 3 slots per
+ * isolate (slot()) and results are cached in memory for a short TTL.
  */
 
 const key = () => (process.env.POSTHOG_PERSONAL_API_KEY || "").trim();
@@ -80,16 +80,35 @@ function scopeFor(path: string, method: string): string {
   return "project:read";
 }
 
-let active = 0;
-const waiting: (() => void)[] = [];
+/**
+ * At most SLOTS PostHog requests in flight per isolate (the query API allows 3 concurrent queries per project).
+ * Waiters poll for a free slot rather than being woken by the request that frees one: on Workers a request must not
+ * wait on a promise another request settles (its continuation can be dropped once that request ends), and a slot held
+ * by a cancelled request (its `finally` never runs) used to stay taken for the isolate's life, so every later PostHog
+ * call there hung until the client gave up (people 32 s, 7 Dec 2026). A slot older than SLOT_MAX_MS is presumed dead,
+ * and nobody waits longer than WAIT_MAX_MS.
+ */
+const SLOTS = 3;
+const SLOT_MAX_MS = 50_000;
+const WAIT_MAX_MS = 15_000;
+const POLL_MS = 50;
+const held = new Map<number, number>();
+let slotSeq = 0;
+
+function freeSlots(now: number): number {
+  for (const [id, at] of held) if (now - at > SLOT_MAX_MS) held.delete(id);
+  return SLOTS - held.size;
+}
+
 async function slot<T>(fn: () => Promise<T>): Promise<T> {
-  if (active >= 3) await new Promise<void>((r) => waiting.push(r));
-  active++;
+  const start = Date.now();
+  while (freeSlots(Date.now()) <= 0 && Date.now() - start < WAIT_MAX_MS) await new Promise((r) => setTimeout(r, POLL_MS));
+  const id = ++slotSeq;
+  held.set(id, Date.now());
   try {
     return await fn();
   } finally {
-    active--;
-    waiting.shift()?.();
+    held.delete(id);
   }
 }
 

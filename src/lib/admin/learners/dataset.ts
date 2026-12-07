@@ -1,7 +1,7 @@
 import "server-only";
 import { adminEmails } from "@/lib/admin/auth";
 import { supabase } from "@/lib/supabase";
-import { allEvents, invalidateEventStore } from "@/lib/admin/eventStore";
+import { eventSnapshot, invalidateEventStore, rowAt, str } from "@/lib/admin/eventStore";
 import { isLikelyBot } from "@/lib/admin/traffic/model";
 import { isCourseVisit } from "@/lib/learn/paths";
 import type { Features } from "./types";
@@ -165,6 +165,24 @@ async function listAuthUsers(): Promise<AuthUser[]> {
   return out;
 }
 
+/** signed-in rows and course pages from the shared copy (eventStore.ts): only those rows become objects */
+async function learnerEvents(): Promise<EventRow[]> {
+  const snap = await eventSnapshot();
+  const course = new Map<number, boolean>();
+  const out: EventRow[] = [];
+  for (let i = 0; i < snap.n; i++) {
+    let keep = !!str(snap, "user_id", i);
+    if (!keep) {
+      const p = snap.s.page_path[i];
+      let c = course.get(p);
+      if (c === undefined) course.set(p, (c = isCourseVisit(p < 0 ? null : snap.dict[p])));
+      keep = c;
+    }
+    if (keep) out.push(rowAt(snap, i) as unknown as EventRow);
+  }
+  return out;
+}
+
 async function load(): Promise<Dataset> {
   const admins = new Set(await adminEmails());
   const [users, profiles, progress, streaks, assessments, answers, notes, bookmarks, comments, events, trials] = await Promise.all([
@@ -178,7 +196,7 @@ async function load(): Promise<Dataset> {
     readAll<Dataset["bookmarks"][number]>("bookmarks", "id,user_id,course_id,week,lesson_slug,created_at"),
     readAll<Dataset["comments"][number]>("lesson_comments", "id,user_id,course_id,week,lesson_slug,created_at"),
     // signed-in rows and course pages, from the shared copy (eventStore.ts) instead of a full table read each time
-    allEvents().then((rows) => rows.filter((e) => e.user_id || isCourseVisit(e.page_path as string | null)) as unknown as EventRow[]),
+    learnerEvents(),
     readAll<Dataset["trials"][number]>("trial_attempts", "id,user_id,week,part,score,total,passed,finished_at,started_at", (q) => q, true),
   ]);
 
