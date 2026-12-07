@@ -23,6 +23,7 @@ import {
 } from "./report";
 import { resolveWindow, startOf, validTz, type Window } from "./time";
 import { sharedCache } from "@/lib/admin/sharedCache";
+import { archivedBefore } from "@/lib/analytics/retention";
 
 export type Params = { win: Window; filters: Filters; meUser: string | null; tz: string; now: number };
 
@@ -47,7 +48,14 @@ const meta = (p: Params, ds: { total: number; capped: boolean }) => ({
   excludeMe: !!p.meUser,
   scanned: ds.total,
   capped: ds.capped,
+  archivedBefore: archivedIn(p.win.prevStart),
 });
+
+/** when the retention job is on and this window (with its previous period) reaches before its cutoff: old anonymous rows are archived */
+function archivedIn(from: number): string | null {
+  const cut = archivedBefore(process.env);
+  return cut !== null && from < cut ? new Date(cut).toISOString() : null;
+}
 
 const main = (p: Params) => getDataset(p.win.prevStart, p.win.end, p.meUser);
 

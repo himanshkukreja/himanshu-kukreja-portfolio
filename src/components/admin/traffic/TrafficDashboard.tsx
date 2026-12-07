@@ -193,6 +193,7 @@ export default function TrafficDashboard() {
           excluded {fmtNum(ex.bots)} bot events
           {exReasons.length ? ` (${exReasons.map(([r, n]) => `${r} ${fmtNum(n)}`).join(" · ")})` : ""} · {fmtNum(ex.internal)} dev/internal
           {o?.excludeMe ? ` · ${fmtNum(ex.me)} yours` : ""} · scanned {fmtNum(o?.scanned)} rows{o?.capped ? " (capped at 200k)" : ""}
+          {o?.archivedBefore ? ` · anonymous visits before ${o.archivedBefore.slice(0, 10)} archived` : ""}
         </p>
       )}
 

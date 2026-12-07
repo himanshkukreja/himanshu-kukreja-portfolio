@@ -268,13 +268,18 @@ async function computeGetLearnerDetail(userId: string, tz: string): Promise<Lear
     (async () => {
       const vids = Array.from(new Set(u.events.map((e) => e.visitor_id).filter(Boolean))) as string[];
       if (!vids.length) return null;
-      const { data } = await supabase
-        .from("analytics_events")
-        .select("created_at,page_path,referrer,referrer_domain,utm_source,utm_medium,utm_campaign,user_agent,device_type,country,city")
-        .in("visitor_id", vids.slice(0, 50))
-        .order("created_at", { ascending: true })
-        .limit(1);
-      return data?.[0] || null;
+      const cols = "page_path,referrer,referrer_domain,utm_source,utm_medium,utm_campaign,user_agent,device_type,country,city";
+      // the browsers' first row, or their first archived row (analytics_visitor_first_seen, lib/analytics/retention.ts:
+      // a browser's anonymous rows are archived when it hadn't signed in yet), whichever is earlier
+      const [live, archived] = await Promise.all([
+        supabase.from("analytics_events").select(`created_at,${cols}`).in("visitor_id", vids.slice(0, 50)).order("created_at", { ascending: true }).limit(1),
+        supabase.from("analytics_visitor_first_seen").select(`created_at:first_seen,${cols}`).in("visitor_id", vids.slice(0, 50)).order("first_seen", { ascending: true }).limit(1),
+      ]);
+      const a = (live.data?.[0] || null) as Record<string, string | null> | null;
+      // no table yet (migration not applied) → error → just the live rows
+      const b = (archived.error ? null : archived.data?.[0] || null) as Record<string, string | null> | null;
+      if (a && b) return Date.parse(String(b.created_at)) < Date.parse(String(a.created_at)) ? b : a;
+      return a || b;
     })(),
   ]);
   type Txt = Record<string, unknown>;

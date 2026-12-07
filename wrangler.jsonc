@@ -35,7 +35,10 @@
   // LLD case study takes ~9 s cold, so its rebuilds kept failing and the old page stayed (Design Patterns release, Nov 2026)
   // DB_BACKUP + SUPABASE_URL: the nightly database backup (cloudflare/db-backup.ts) into the DB_BACKUPS bucket; production
   // only (staging shares this database, so it has neither the switch nor the bucket)
-  "vars": { "APP_ENV": "production", "SDM_SNAPSHOT": "off", "NEXT_CACHE_DO_QUEUE_REVALIDATION_TIMEOUT_MS": "30000", "DSA_PLAYGROUND_FILES": "on", "JUDGE_URL": "https://judge-lite.systemdesignmastery.dev", "JUDGE_KEY_ID": "prod", "DB_BACKUP": "on", "SUPABASE_URL": "https://jnvxizdhpecnydnvhell.supabase.co" },
+  // ANALYTICS_RETENTION (off | dry-run | on) + _DAYS: the daily archive-to-R2-then-delete of old anonymous analytics_events
+  // rows (cloudflare/analytics-retention.ts, rule in src/lib/analytics/retention.ts); "on" only with the owner's OK and
+  // supabase/migrations/20261207_analytics_retention.sql applied
+  "vars": { "APP_ENV": "production", "SDM_SNAPSHOT": "off", "NEXT_CACHE_DO_QUEUE_REVALIDATION_TIMEOUT_MS": "30000", "DSA_PLAYGROUND_FILES": "on", "JUDGE_URL": "https://judge-lite.systemdesignmastery.dev", "JUDGE_KEY_ID": "prod", "DB_BACKUP": "on", "ANALYTICS_RETENTION": "off", "ANALYTICS_RETENTION_DAYS": "185", "SUPABASE_URL": "https://jnvxizdhpecnydnvhell.supabase.co" },
   // SEARCH: the smart-search engine's own Worker (wrangler.search.jsonc; too big for this one's memory)
   "services": [
     { "binding": "WORKER_SELF_REFERENCE", "service": "sdm-course" },

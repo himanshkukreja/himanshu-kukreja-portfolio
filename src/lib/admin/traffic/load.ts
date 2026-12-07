@@ -108,22 +108,61 @@ export function meVisitors(userId: string): Promise<Set<string>> {
   });
 }
 
+/** when the retention migration isn't applied yet (no first-seen table / RPC): skip the lookup for a while */
+let firstSeenMissingAt = 0;
+const MISSING = /PGRST202|PGRST205|42883|42P01|does not exist|could not find/i;
+
+/**
+ * Which of `ids` were first seen in rows the retention job archived (analytics_visitor_first_seen, see
+ * lib/analytics/retention.ts) before `before`. One RPC per 1000 ids (PostgREST returns at most 1000 rows).
+ */
+async function archivedPrior(ids: string[], before: number): Promise<Set<string>> {
+  const out = new Set<string>();
+  if (!ids.length || Date.now() - firstSeenMissingAt < 10 * 60_000) return out;
+  const chunks: string[][] = [];
+  for (let i = 0; i < ids.length; i += 1000) chunks.push(ids.slice(i, i + 1000));
+  const iso = new Date(before).toISOString();
+  for (let i = 0; i < chunks.length; i += 4) {
+    const results = await Promise.all(chunks.slice(i, i + 4).map((c) => supabase.rpc("analytics_prior_visitors", { ids: c, before: iso })));
+    for (const { data, error } of results) {
+      if (error) {
+        if (MISSING.test(`${error.code ?? ""} ${error.message}`)) {
+          firstSeenMissingAt = Date.now();
+          return out;
+        }
+        throw new Error(`analytics_prior_visitors: ${error.message}`);
+      }
+      // a set of text comes back as plain values (or one-key objects on older PostgREST)
+      for (const v of (data ?? []) as unknown[]) {
+        const id = typeof v === "string" ? v : v && typeof v === "object" ? Object.values(v)[0] : null;
+        if (typeof id === "string") out.add(id);
+      }
+    }
+  }
+  return out;
+}
+
 /**
  * Which of `ids` were seen before `before` (→ returning, not new). From the shared copy when held (every row older than
  * the window is in it; the Supabase version asks in chunks of 120 ids, 4 at a time: tens of round trips for a month),
- * else from Supabase (a short window has few ids).
+ * else from Supabase (a short window has few ids). Browsers whose old rows the retention job archived are asked of
+ * their first-seen table, so the answer is the same as before the delete.
  */
 export async function priorVisitors(ids: string[], before: number): Promise<Set<string>> {
   if (!ids.length) return new Set();
-  if (!eventsHeld()) return distinctVisitors((q) => q.lt("created_at", new Date(before).toISOString()), ids);
-  const want = new Set(ids);
-  const found = new Set<string>();
-  // oldest first: stop at the window start
-  for (const r of await allEvents()) {
-    if (Date.parse(r.created_at) >= before) break;
-    const v = r.visitor_id as string | null;
-    if (v && want.has(v)) found.add(v);
+  let found: Set<string>;
+  if (!eventsHeld()) found = await distinctVisitors((q) => q.lt("created_at", new Date(before).toISOString()), ids);
+  else {
+    const want = new Set(ids);
+    found = new Set<string>();
+    // oldest first: stop at the window start
+    for (const r of await allEvents()) {
+      if (Date.parse(r.created_at) >= before) break;
+      const v = r.visitor_id as string | null;
+      if (v && want.has(v)) found.add(v);
+    }
   }
+  for (const v of await archivedPrior(ids.filter((v) => !found.has(v)), before)) found.add(v);
   return found;
 }
 

@@ -93,7 +93,7 @@ function parseExact(text: string): unknown {
   } as (k: string, v: unknown) => unknown);
 }
 
-async function sha256Hex(data: Uint8Array): Promise<string> {
+export async function sha256Hex(data: Uint8Array): Promise<string> {
   const d = await crypto.subtle.digest("SHA-256", data);
   return [...new Uint8Array(d)].map((b) => b.toString(16).padStart(2, "0")).join("");
 }
@@ -138,7 +138,7 @@ function gzipper() {
   };
 }
 
-async function gzipText(text: string) {
+export async function gzipText(text: string) {
   const g = gzipper();
   await g.write(text);
   return g.close();

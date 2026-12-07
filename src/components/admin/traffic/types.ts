@@ -6,6 +6,8 @@ export type Meta = {
   excludeMe: boolean;
   scanned: number;
   capped: boolean;
+  /** retention on and the window reaches before its cutoff: anonymous rows older than this are archived (counts there are lower) */
+  archivedBefore?: string | null;
 };
 
 export type OverviewRes = Meta & {

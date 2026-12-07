@@ -3,11 +3,13 @@
 //    sends browsers "public, max-age=0, must-revalidate"; a Worker's response reaches the browser as is,
 //    and browsers honour stale-while-revalidate in their own cache (stale HTML / RSC from disk);
 // 2. the hourly publishing job (vercel.json crons on Vercel): /api/cron/publish-due;
-// 3. the nightly database backup to R2 (cloudflare/db-backup.ts), from the same hourly cron.
+// 3. the nightly database backup to R2 (cloudflare/db-backup.ts), from the same hourly cron;
+// 4. the daily analytics_events retention (cloudflare/analytics-retention.ts), off unless ANALYTICS_RETENTION is set.
 // (Cache header approach from the Markdrop session's Workers audit, Nov 2026.)
 // @ts-expect-error built by `opennextjs-cloudflare build`
 import { default as handler } from "../.open-next/worker.js";
 import { maybeBackup, type BackupEnv } from "./db-backup";
+import { maybeRetain, type RetentionEnv } from "./analytics-retention";
 
 type Ctx = { waitUntil(p: Promise<unknown>): void };
 
@@ -115,6 +117,7 @@ export default {
   async scheduled(event: { scheduledTime?: number }, env: unknown, ctx: Ctx) {
     ctx.waitUntil(handler.fetch(new Request("https://systemdesignmastery.dev/api/cron/publish-due"), env, ctx));
     ctx.waitUntil(maybeBackup(env as BackupEnv, event.scheduledTime ?? Date.now()).catch((e) => console.error("db-backup failed", e)));
+    ctx.waitUntil(maybeRetain(env as RetentionEnv, event.scheduledTime ?? Date.now()).catch((e) => console.error("analytics-retention failed", e)));
   },
 };
 

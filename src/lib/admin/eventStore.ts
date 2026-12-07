@@ -20,6 +20,10 @@ import { background } from "@/lib/platform";
  *   invalidateEventStore() to drop the copy at once).
  *
  * Outside Cloudflare (next dev, Vercel) there's no KV: memory only, same rules.
+ *
+ * Size: with the retention job on (cloudflare/analytics-retention.ts, rule in lib/analytics/retention.ts) the table, and
+ * so this copy, holds anonymous rows of the last ~185 days only (plus every signed-in browser's rows and the events
+ * behind all-time numbers); a browser's archived history is answered by analytics_visitor_first_seen.
  */
 
 /** Every column the Learners dataset (EVENT_COLS) and the Traffic report (COLUMNS) read. */
