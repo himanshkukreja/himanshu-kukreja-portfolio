@@ -170,8 +170,17 @@ export const adminShortsStats = sharedCache("shorts_stats", (days: number) => sh
  */
 export const shortScore = (s: ShortStat) => (5 * s.votes + 4 * s.saves + 3 * s.comments + 2 * (s.toLecture + s.shares) + s.done + 1) / (s.viewers + 4);
 
+/** The feed's "top" order, shared across instances and kept 6 h: the public /shorts page renders on every crawl of a
+ * `?of=` link, and an uncached shortsStats there read ~0.4 MB plus three tables from Supabase per render, which used up
+ * the free plan's egress in Dec 2026 (the project was blocked: every query and sign-in answered 402). */
+const topIdsCached = sharedCache("shorts_top_ids", (limit: number, days: number) => rankTop(limit, days), { revalidate: 6 * 3600, maxAge: 7 * 24 * 3600 });
+
 /** Ids of the best shorts (only ones somebody engaged with), best first. */
-export async function topShortIds(limit = 60, days = 30): Promise<string[]> {
+export function topShortIds(limit = 60, days = 30): Promise<string[]> {
+  return topIdsCached(limit, days);
+}
+
+async function rankTop(limit: number, days: number): Promise<string[]> {
   const st = await shortsStats(days);
   return st.shorts
     .filter((s) => s.votes + s.saves + s.comments + s.done + s.toLecture > 0)

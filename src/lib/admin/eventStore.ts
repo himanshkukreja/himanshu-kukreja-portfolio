@@ -217,8 +217,9 @@ const KEY = "admin:analytics-events:v2";
 /** the row-object copy before 7 Dec 2026, dropped by invalidateEventStore() while it may still sit in KV */
 const OLD_KEY = "admin:analytics-events:v1";
 const SYNC_MS = 20_000;
-const FULL_MS = 3 * 3600_000;
-const OVERLAP_MS = 5 * 60_000;
+// a full read is the whole table (~23 MB of JSON): once a day, not every 3 h (Supabase egress, Dec 2026)
+const FULL_MS = 24 * 3600_000;
+const OVERLAP_MS = 30 * 60_000;
 const KV_WRITE_MS = 60_000;
 const PAGE = 1000;
 const PARALLEL = 6;

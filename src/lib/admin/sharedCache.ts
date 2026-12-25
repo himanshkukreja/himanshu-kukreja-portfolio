@@ -115,6 +115,8 @@ const KV_PREFIX = "admin-swr:v1:";
 const EPOCH_KEY = `${KV_PREFIX}~epochs`;
 /** a stored value outlives maxAge by far: an old copy shown at once (and refreshed) beats a cold rebuild */
 const KV_TTL_S = 7 * 86_400;
+/** after a cold compute fails, the same isolate answers with an error for this long instead of retrying the source */
+const COLD_FAIL_BACKOFF_MS = 60_000;
 const STALE_WAIT_MS = 1500;
 /** how long an isolate trusts its copy of the tag epochs before reading them again */
 const EPOCH_TTL_MS = 5000;
@@ -302,8 +304,9 @@ export function sharedCache<A extends unknown[], T>(name: string, fn: (...args: 
           await writeGen(rv, args, await stamped(...args));
           await new Promise((r) => setTimeout(r, WRITE_GRACE_MS));
         } catch {
-          // failed or not kept: the stored value stays; the next stale read tries again
-          refreshedAt.delete(key);
+          // failed or not kept: the stored value stays; the next try waits a period (a failing source, e.g. a
+          // Supabase project over quota, must not be hit again on every request)
+          refreshedAt.set(key, Date.now());
         }
       });
       refreshedAt.set(key, Date.now());
@@ -330,13 +333,15 @@ export function sharedCache<A extends unknown[], T>(name: string, fn: (...args: 
     else background(put);
     return fresh;
   };
+  /** per isolate: when a cold compute (nothing stored) last failed, so a failing source isn't asked on every request */
+  const coldFailedAt = new Map<string, number>();
   const refreshKv = (key: string, args: A, rv: number) => {
     if (Date.now() - (refreshedAt.get(key) ?? 0) < rv * 1000) return null;
     refreshedAt.set(key, Date.now());
     if (refreshedAt.size > 2000) refreshedAt.clear();
     const p = computeKv(key, args, true).catch(() => {
-      // failed: the stored value stays; the next stale read tries again
-      refreshedAt.delete(key);
+      // failed: the stored value stays; the next try waits a period (don't hammer a failing source)
+      refreshedAt.set(key, Date.now());
       return null;
     });
     background(p);
@@ -360,7 +365,15 @@ export function sharedCache<A extends unknown[], T>(name: string, fn: (...args: 
       }
     }
     if (!hit) {
-      const fresh = await computeKv(key, args, false);
+      // nothing stored and the last cold compute here failed moments ago: fail fast instead of asking the source again
+      const failed = coldFailedAt.get(key);
+      if (failed && Date.now() - failed < COLD_FAIL_BACKOFF_MS) throw new Error(`${name}: source unavailable (retrying shortly)`);
+      const fresh = await computeKv(key, args, false).catch((e) => {
+        coldFailedAt.set(key, Date.now());
+        if (coldFailedAt.size > 2000) coldFailedAt.clear();
+        throw e;
+      });
+      coldFailedAt.delete(key);
       return fresh instanceof Unkept ? fresh.value : fresh.v;
     }
     const age = (Date.now() - hit.at) / 1000;
